@@ -1,4 +1,4 @@
-# CARA write-up
+# CARA (Cache-Aware Runtime for Agents): write-up
 
 ## Results
 

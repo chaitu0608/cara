@@ -1,4 +1,4 @@
-# CARA
+# CARA: Cache-Aware Runtime for Agents
 
 CARA is a small coding-agent harness in Go. It gives a task to DeepSeek Flash through the Respan gateway, runs the tools the model asks for, and repeats until the task is done or a limit is reached. It uses only the Go standard library.
 
