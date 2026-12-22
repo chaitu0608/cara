@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,9 +30,9 @@ const (
 )
 
 type options struct {
+	task, workspace, endpoint, runs, ledger string
 	verify                                  string
 	strict                                  bool
-	task, workspace, endpoint, runs, ledger string
 	maxTurns, maxOutput, contextThreshold   int
 	budget                                  float64
 	commandTimeout                          time.Duration
@@ -69,8 +68,6 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("cara", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.BoolVar(&o.strict, "strict-usage", false, "stop on missing or inconsistent usage")
-	fs.StringVar(&o.verify, "verify", "", "optional independent shell check in the workspace after reported success")
 	fs.StringVar(&o.task, "task", "", "file with the task for the model (required)")
 	fs.StringVar(&o.workspace, "workspace", "", "new or empty directory to work in, outside this one (required)")
 	fs.StringVar(&o.endpoint, "endpoint", "gateway", "Respan endpoint: gateway or passthrough")
@@ -79,6 +76,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.contextThreshold, "context-threshold", 150000, "compact the conversation at about this many tokens")
 	fs.Float64Var(&o.budget, "budget", budget.TotalLimitUSD, "most this run may spend, in US dollars")
 	fs.DurationVar(&o.commandTimeout, "command-timeout", 20*time.Minute, "longest a bash command may run")
+	fs.StringVar(&o.verify, "verify", "", "shell command, run in the workspace, that must succeed before the task counts as complete")
+	fs.BoolVar(&o.strict, "strict-usage", false, "stop when a reply's token usage is missing or inconsistent")
 	fs.StringVar(&o.runs, "runs", "runs", "directory for run logs")
 	fs.StringVar(&o.ledger, "ledger", "", "spending ledger shared by all runs (default ~/.cara/respan-spend.jsonl)")
 	fs.Func("deny", "directory that commands may not read; can be repeated", func(p string) error {
@@ -139,22 +138,11 @@ func start(ctx context.Context, o options, stderr io.Writer) (*runlog.Summary, e
 	}
 
 	a := agent.Agent{
-		StrictUsage: o.strict, Client: client, Tools: env, Ledger: ledger, Log: log, Progress: stderr,
+		Client: client, Tools: env, Ledger: ledger, Log: log, Progress: stderr, StrictUsage: o.strict, Verify: o.verify,
 		MaxTurns: o.maxTurns, MaxOutputTokens: o.maxOutput, CompactAt: o.contextThreshold, RetryDelay: 5 * time.Second,
 	}
 	summary := a.Run(ctx, string(task))
 	summary.Endpoint, summary.Model = endpoint.BaseURL, endpoint.Model
-	if o.verify != "" && summary.Result == agent.Completed {
-		out, ok := verify(ctx, env, o.verify)
-		log.Event("verification", map[string]any{"command": o.verify, "result": out, "passed": ok})
-		summary.Verified = &ok
-		if ok {
-			summary.Reason = "model reported completion and the configured check passed"
-		} else {
-			summary.Result = agent.Failed
-			summary.Reason = "model reported completion but the configured check failed"
-		}
-	}
 	if err := log.Finish(summary); err != nil {
 		summary.Result, summary.Reason = agent.Stopped, err.Error()
 	}
@@ -190,11 +178,4 @@ func openWorkspace(o options, stderr io.Writer) (*tools.Env, error) {
 		fmt.Fprintln(stderr, "warning: no sandbox on this system; commands run with your full permissions")
 	}
 	return env, nil
-}
-
-// Verification runs once, under the same bounds, without sending more model requests.
-func verify(ctx context.Context, env *tools.Env, command string) (string, bool) {
-	args, _ := json.Marshal(map[string]any{"command": command, "timeout_seconds": 900})
-	out := env.Call(ctx, "bash", string(args))
-	return out, strings.HasSuffix(out, "[exit 0]")
 }

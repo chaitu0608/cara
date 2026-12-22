@@ -30,11 +30,14 @@ var systemPrompt string
 
 // Sent when the model stops calling tools without saying whether it is done.
 const (
-	nudge      = "No human is available to answer. Continue working on the task. When it is fully done and verified, reply starting with TASK COMPLETE; if it is impossible, reply starting with TASK FAILED."
-	cutOff     = "Your previous reply was cut off at the output token limit. Think briefly, then make the next tool call or give the final answer."
-	maxNudges  = 3
-	maxRetries = 3 // per turn
-	maxWait    = 2 * time.Minute
+	nudge       = "No human is available to answer. Continue working on the task. When it is fully done and verified, reply starting with TASK COMPLETE; if it is impossible, reply starting with TASK FAILED."
+	cutOff      = "Your previous reply was cut off at the output token limit. Think briefly, then make the next tool call or give the final answer."
+	checkFailed = "The task is not complete. The harness ran its own check and it failed. Fix the cause in the project, verify it, then reply starting with TASK COMPLETE again.\n\nCheck: %s\n\n%s"
+	maxNudges   = 3
+	maxChecks   = 3
+	maxRetries  = 3       // per turn
+	maxContext  = 990_000 // tokens of prompt and reply, just under DeepSeek Flash's 1M
+	maxWait     = 2 * time.Minute
 )
 
 // The possible values of Summary.Result.
@@ -56,6 +59,7 @@ type Agent struct {
 	CompactAt       int           // compact the conversation at this many tokens
 	RetryDelay      time.Duration // doubles with every retry
 	StrictUsage     bool          // stop when a reply's usage is missing or inconsistent
+	Verify          string        // optional shell command that must succeed before the task counts as complete
 
 	messages []llm.Message
 	summary  runlog.Summary
@@ -91,7 +95,7 @@ func (a *Agent) Run(ctx context.Context, task string) runlog.Summary {
 }
 
 func (a *Agent) loop(ctx context.Context) (result, reason string) {
-	nudges := 0
+	nudges, checks := 0, 0
 	for a.summary.Turns < a.MaxTurns {
 		if ctx.Err() != nil {
 			return Stopped, "interrupted"
@@ -115,7 +119,22 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 		switch {
 		case strings.HasPrefix(text, "TASK COMPLETE"):
 			a.summary.FinalMessage = text
-			return Completed, "the model reported the task complete"
+			if a.Verify == "" {
+				return Completed, "the model reported the task complete"
+			}
+			checks++
+			out, ok := a.check(ctx)
+			switch {
+			case ok:
+				return Completed, "the model reported the task complete and the check passed"
+			case ctx.Err() != nil:
+				return Stopped, "interrupted"
+			case checks == maxChecks:
+				return Failed, fmt.Sprintf("the model reported the task complete, but the check failed %d times", checks)
+			}
+			feedback := fmt.Sprintf(checkFailed, a.Verify, out)
+			a.append(llm.Message{Role: "user", Content: &feedback})
+			continue
 		case strings.HasPrefix(text, "TASK FAILED"):
 			a.summary.FinalMessage = text
 			return Failed, "the model reported that it could not finish"
@@ -132,6 +151,17 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 	return Stopped, fmt.Sprintf("reached the limit of %d turns", a.MaxTurns)
 }
 
+// check runs the Verify command with the same limits as the model's own commands.
+func (a *Agent) check(ctx context.Context) (output string, ok bool) {
+	args, _ := json.Marshal(map[string]any{"command": a.Verify, "timeout_seconds": 900}) // always encodes
+	output = a.Tools.Call(ctx, "bash", string(args))
+	ok = !failed("bash", output)
+	a.summary.Verified = &ok
+	a.Log.Event("check", map[string]any{"command": a.Verify, "output": output, "passed": ok})
+	fmt.Fprintf(a.Progress, "  check -> %s\n", clip(lastLine(output), 80))
+	return output, ok
+}
+
 // ask sends the conversation and returns the model's reply. Failed attempts are
 // retried a few times. Every attempt, retries included, needs its own
 // reservation, so a retry can never spend money the budget does not have.
@@ -142,10 +172,9 @@ func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
 	}
-	// Keep room for completion and provider formatting. JSON byte count
-	// deliberately overestimates input, independently of compaction.
-	if a.MaxOutputTokens > 384000 || len(body)+a.MaxOutputTokens > 990000 {
-		return nil, errors.New("request exceeds safe model context or output limit")
+	// A token covers at least one byte, so this overestimates the request.
+	if len(body)+a.MaxOutputTokens > maxContext {
+		return nil, fmt.Errorf("request of %d bytes could exceed the model's context", len(body))
 	}
 	for attempt := 1; ; attempt++ {
 		reply, err := a.attempt(ctx, body, attempt)

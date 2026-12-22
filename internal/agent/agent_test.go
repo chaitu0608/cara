@@ -319,3 +319,38 @@ func TestContextRefusedBeforeSending(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+// "TASK COMPLETE" is only a claim. When the harness's own check disagrees, the
+// model gets the output and another chance, but not endless ones.
+func TestFailedCheckGoesBackToTheModel(t *testing.T) {
+	a, model := newAgent(t,
+		say("TASK COMPLETE too early"),
+		callTools("fix", "write", `{"path":"app.txt","content":"ready"}`),
+		say("TASK COMPLETE for real"),
+	)
+	a.Verify = "cat app.txt"
+	s := a.Run(context.Background(), "task")
+	if s.Result != Completed || s.Verified == nil || !*s.Verified || s.FinalMessage != "TASK COMPLETE for real" {
+		t.Fatalf("summary = %+v", s)
+	}
+	second := model.requests[1].Messages
+	if feedback := string(second[len(second)-1]); !strings.Contains(feedback, `"role":"user"`) || !strings.Contains(feedback, "cat app.txt") || !strings.Contains(feedback, "No such file") {
+		t.Errorf("the model was not told what failed: %s", feedback)
+	}
+	for i, m := range model.requests[0].Messages {
+		if !bytes.Equal(m, second[i]) {
+			t.Errorf("message %d changed", i)
+		}
+	}
+
+	b, model := newAgent(t, say("TASK COMPLETE"), say("TASK COMPLETE"), say("TASK COMPLETE"))
+	b.Verify = "exit 3"
+	if s := b.Run(context.Background(), "task"); s.Result != Failed || s.Verified == nil || *s.Verified || len(model.requests) != 3 {
+		t.Errorf("%s (%s) after %d requests", s.Result, s.Reason, len(model.requests))
+	}
+
+	c, _ := newAgent(t, say("TASK COMPLETE"))
+	if s := c.Run(context.Background(), "task"); s.Result != Completed || s.Verified != nil {
+		t.Errorf("without a check: %+v", s)
+	}
+}
