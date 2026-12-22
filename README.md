@@ -4,7 +4,7 @@ CARA is a small coding-agent harness in Go. It gives a task to DeepSeek Flash th
 
 The included task, [`tasks/loco-notes.md`](tasks/loco-notes.md), asks the model to build, test and run a Notes REST API with a browser frontend in Rust, using [Loco](https://loco.rs). The design goal is a high prompt cache hit rate over a cold run.
 
-The submitted run completed the task with a **97.40%** cache hit rate over 50 turns, at an estimated cost of $0.085. The app it built is in [`notes_api/`](notes_api), and full results are in [WRITEUP.md](WRITEUP.md).
+The submitted run completed the task with a **97.40%** cache hit rate over 50 turns, at an estimated cost of $0.085. The app it built is in [`notes_api/`](notes_api), and full results are in [WRITEUP.md](WRITEUP.md). That run used commit `e4c957d`; the code here has changed since.
 
 ## Build and test
 
@@ -39,12 +39,14 @@ The workspace must be new or empty, so everything in it afterwards was made by t
 | `-context-threshold` | `150000` | Compact the conversation at about this many tokens |
 | `-command-timeout` | `20m` | Longest a shell command may run |
 | `-deny` | none | Directory that shell commands may not read; repeatable |
+| `-verify` | none | Shell command, run in the workspace, that must succeed before the task counts as complete |
+| `-strict-usage` | off | Stop when a reply's token usage is missing or inconsistent |
 | `-runs` | `runs` | Where run logs go |
 | `-ledger` | `~/.cara/respan-spend.jsonl` | Spending record shared by all runs |
 
 Exit status: `0` the model reported the task complete, `1` the run ended without completing it, `2` the run never started.
 
-`0` means the model said it was done. CARA does not check the result independently.
+Without `-verify`, `0` only means the model said it was done. With it, CARA runs the command itself. If it fails, the model gets the output and can fix the problem; after three failed checks the run ends as failed.
 
 ## Architecture
 
@@ -65,7 +67,7 @@ One turn:
 4. Append the model's message unchanged.
 5. Run every tool call and append one result for each.
 
-The run ends when a reply starts with `TASK COMPLETE` or `TASK FAILED`, or at a limit, an error or an interruption. If the model stops without either phrase, it is reminded up to three times.
+The run ends when a reply starts with `TASK COMPLETE` (and the `-verify` command, if any, succeeds) or `TASK FAILED`, or at a limit, an error or an interruption. If the model stops without either phrase, it is reminded up to three times.
 
 ## Tools
 
@@ -80,6 +82,9 @@ The run ends when a reply starts with `TASK COMPLETE` or `TASK FAILED`, or at a 
 
 - **Errors go back to the model as text**, including malformed arguments and unknown tools, so it can correct itself.
 - **Output is capped at 8,000 bytes** per result. The start and the end are kept, because build errors usually come last.
+- **Output is tidied before it is cut.** Color codes, Cargo's progress lines and library frames in Rust backtraces are left out, and a long directory shared by `grep` results is shown once. Errors, failed tests, test counts and the project's own stack frames stay. `read` always shows a file as it is.
+- **A failure anywhere in a pipeline counts**, so `cargo test | tail` cannot hide one.
+- **Repeated failures are pointed out.** When the same call fails in the same way three times, the result says so.
 - **File tools stay in the workspace.** Symlinks are resolved before the check.
 - **`bash` runs in its own process group**, so a timeout kills its children too. Servers left running are stopped when the run ends.
 - **Commands get an allowlist of environment variables**, so the API key is not passed to them.
@@ -156,4 +161,3 @@ go test ./internal/agent -run Compaction -v
 - A stopped run cannot be resumed.
 - Compaction keeps a short form of older steps, so details can be lost.
 - The sandbox is macOS only.
-- The exit status shown for a shell pipeline is that of its last command, so `cargo test | tail` can show `exit 0` after a failure. The error text is still in the output.
