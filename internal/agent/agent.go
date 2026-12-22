@@ -11,6 +11,7 @@ package agent
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,9 @@ const (
 
 // Agent works on one task. All fields must be set before Run.
 type Agent struct {
+	StrictUsage     bool
+	previousFailure string
+	repeated        int
 	Client          *llm.Client
 	Tools           *tools.Env
 	Ledger          *budget.Ledger
@@ -137,6 +141,11 @@ func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
 	}
+	// Keep room for completion and provider formatting. JSON byte count
+	// deliberately overestimates input, independently of compaction.
+	if a.MaxOutputTokens > 384000 || len(body)+a.MaxOutputTokens > 990000 {
+		return nil, errors.New("request exceeds safe model context or output limit")
+	}
 	for attempt := 1; ; attempt++ {
 		reply, err := a.attempt(ctx, body, attempt)
 		if err == nil {
@@ -147,7 +156,7 @@ func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
 			}
 			return withDefaults(reply), nil
 		}
-		if attempt > maxRetries || ctx.Err() != nil || !worthRetrying(err) {
+		if errors.Is(err, errUncertain) || attempt > maxRetries || ctx.Err() != nil || !worthRetrying(err) {
 			return nil, err
 		}
 		wait := retryWait(err, a.RetryDelay<<(attempt-1))
@@ -185,12 +194,18 @@ func (a *Agent) attempt(ctx context.Context, body []byte, number int) (*llm.Chat
 	if errors.As(sendErr, &apiErr) {
 		record.RespanLogID = apiErr.LogID
 	}
+	// If accounting is incomplete, retain the full reservation and
+	// stop rather than guessing the price or retrying a billable call.
+	uncertain := a.StrictUsage && (sendErr == nil || llm.MayBeBilled(sendErr)) && !validUsage(record.RawUsage, len(body), a.MaxOutputTokens)
+	if uncertain {
+		sendErr = errUncertain
+	}
 	if sendErr != nil {
 		record.Error = sendErr.Error()
 	}
-	if cost, ok := budget.Cost(record.Usage); ok {
+	if cost, ok := budget.Cost(record.Usage); ok && !uncertain {
 		record.EstimatedCostUSD, record.CostBasis = cost, runlog.BasisUsage
-	} else if sendErr != nil && !llm.MayBeBilled(sendErr) {
+	} else if !uncertain && sendErr != nil && !llm.MayBeBilled(sendErr) {
 		record.EstimatedCostUSD, record.CostBasis = 0, runlog.BasisNotBilled
 	}
 	a.Log.Request(record)
@@ -199,6 +214,20 @@ func (a *Agent) attempt(ctx context.Context, body []byte, number int) (*llm.Chat
 	}
 	a.printRequest(record)
 	return reply, sendErr
+}
+
+var errUncertain = errors.New("unverified usage: kept the full reservation and stopped")
+
+func validUsage(raw []byte, maxIn, maxOut int) bool {
+	var u struct {
+		Input  *int `json:"prompt_tokens"`
+		Output *int `json:"completion_tokens"`
+		Hits   *int `json:"prompt_cache_hit_tokens"`
+		Misses *int `json:"prompt_cache_miss_tokens"`
+	}
+	return json.Unmarshal(raw, &u) == nil && u.Input != nil && u.Output != nil && u.Hits != nil && u.Misses != nil &&
+		*u.Input > 0 && *u.Input <= maxIn && *u.Output >= 0 && *u.Output <= maxOut &&
+		*u.Hits >= 0 && *u.Hits <= *u.Input && *u.Misses == *u.Input-*u.Hits
 }
 
 // worthRetrying is false for errors that would only repeat: a refused request
@@ -236,6 +265,20 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
 	for _, call := range calls {
 		start := time.Now()
 		out := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
+		if strings.HasPrefix(out, "ERROR:") || call.Function.Name == "bash" && !strings.HasSuffix(out, "[exit 0]") {
+			failure := call.Function.Name + "\x00" + call.Function.Arguments + "\x00" + out
+			if a.previousFailure != failure {
+				a.previousFailure = failure
+				a.repeated = 0
+			}
+			a.repeated++
+			if a.repeated == 3 {
+				out = "Repeated failure. Check the cause or change approach before retrying.\n" + out
+			}
+		} else {
+			a.previousFailure = ""
+			a.repeated = 0
+		}
 		a.append(llm.Message{Role: "tool", Content: &out, ToolCallID: call.ID})
 		a.summary.ToolCalls++
 		fmt.Fprintf(a.Progress, "  %s %s -> %s (%.1fs)\n", call.Function.Name, clip(call.Function.Arguments, 120),

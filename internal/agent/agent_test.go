@@ -243,7 +243,12 @@ func TestHowRunsEnd(t *testing.T) {
 
 func TestBudgetStopsTheRunBeforeSending(t *testing.T) {
 	a, model := newAgent(t)
-	a.MaxOutputTokens = 1_000_000 // could cost $1.20, over the $1 limit
+	// Exercise the budget independently of the context size limit.
+	hold, err := a.Ledger.Reserve(.99999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Ledger.Settle(hold, 0, "test")
 	s := a.Run(context.Background(), "task")
 	if s.Result != Stopped || !strings.Contains(s.Reason, "budget exceeded") || len(model.requests) != 0 {
 		t.Fatalf("%s (%s), %d requests", s.Result, s.Reason, len(model.requests))
@@ -280,5 +285,37 @@ func TestEveryAttemptIsAccountedFor(t *testing.T) {
 	}
 	if diff := sum - s.EstimatedCostUSD; diff > 1e-9 || diff < -1e-9 {
 		t.Errorf("requests add up to $%v, summary says $%v", sum, s.EstimatedCostUSD)
+	}
+}
+
+func TestStrictUsageStops(t *testing.T) {
+	for _, bad := range []string{`{}`, `{"prompt_tokens":11,"completion_tokens":2,"prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2}`, `{"prompt_tokens":10,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":10}`} {
+		a, m := newAgent(t, strings.Replace(say("TASK COMPLETE"), usageJSON, bad, 1))
+		a.StrictUsage = true
+		s := a.Run(context.Background(), "check")
+		if s.Result != Stopped || len(m.requests) != 1 || s.EstimatedCostUSD <= 0 {
+			t.Fatalf("bad usage failed open: %+v", s)
+		}
+	}
+}
+
+func TestRepeatedFailuresWarnAndRecover(t *testing.T) {
+	fail := func(id string) string { return callTools(id, "bash", `{"command":"exit 7"}`) }
+	a, m := newAgent(t, fail("a"), fail("b"), fail("c"), callTools("d", "bash", `{"command":"true"}`), say("TASK COMPLETE"))
+	s := a.Run(context.Background(), "task")
+	if s.Result != Completed || s.ToolCalls != 4 || len(m.requests) != 5 {
+		t.Fatal(s)
+	}
+	if !strings.Contains(string(m.requests[3].Messages[len(m.requests[3].Messages)-1]), "Repeated failure") {
+		t.Fatal("missing warning")
+	}
+}
+
+func TestContextRefusedBeforeSending(t *testing.T) {
+	a, m := newAgent(t)
+	a.MaxOutputTokens = 1_000_000
+	s := a.Run(context.Background(), "task")
+	if s.Result != Stopped || !strings.Contains(s.Reason, "context") || len(m.requests) != 0 || a.Ledger.Run() != 0 {
+		t.Fatal(s)
 	}
 }

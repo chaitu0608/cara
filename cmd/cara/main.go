@@ -30,6 +30,7 @@ const (
 )
 
 type options struct {
+	strict                                  bool
 	task, workspace, endpoint, runs, ledger string
 	maxTurns, maxOutput, contextThreshold   int
 	budget                                  float64
@@ -66,6 +67,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("cara", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.BoolVar(&o.strict, "strict-usage", false, "stop on missing or inconsistent usage")
 	fs.StringVar(&o.task, "task", "", "file with the task for the model (required)")
 	fs.StringVar(&o.workspace, "workspace", "", "new or empty directory to work in, outside this one (required)")
 	fs.StringVar(&o.endpoint, "endpoint", "gateway", "Respan endpoint: gateway or passthrough")
@@ -134,7 +136,7 @@ func start(ctx context.Context, o options, stderr io.Writer) (*runlog.Summary, e
 	}
 
 	a := agent.Agent{
-		Client: client, Tools: env, Ledger: ledger, Log: log, Progress: stderr,
+		StrictUsage: o.strict, Client: client, Tools: env, Ledger: ledger, Log: log, Progress: stderr,
 		MaxTurns: o.maxTurns, MaxOutputTokens: o.maxOutput, CompactAt: o.contextThreshold, RetryDelay: 5 * time.Second,
 	}
 	summary := a.Run(ctx, string(task))
