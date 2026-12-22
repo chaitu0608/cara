@@ -1,0 +1,263 @@
+// Package agent runs the loop: ask the model, run the tools it calls, append the
+// results, and repeat until the task is done or a limit is reached.
+//
+// The loop is built around DeepSeek's prompt cache, which discounts the part of
+// a request that starts exactly like an earlier one. The system prompt and tools
+// are constants, history is only ever appended to, assistant messages go back as
+// they came, and nothing that changes (time, cost, turn number) is put in a
+// message. Each request then pays full price only for what is new.
+package agent
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/chaitu0608/cara/internal/budget"
+	"github.com/chaitu0608/cara/internal/llm"
+	"github.com/chaitu0608/cara/internal/runlog"
+	"github.com/chaitu0608/cara/internal/tools"
+)
+
+//go:embed system_prompt.md
+var systemPrompt string
+
+// Sent when the model stops calling tools without saying whether it is done.
+const (
+	nudge      = "No human is available to answer. Continue working on the task. When it is fully done and verified, reply starting with TASK COMPLETE; if it is impossible, reply starting with TASK FAILED."
+	cutOff     = "Your previous reply was cut off at the output token limit. Think briefly, then make the next tool call or give the final answer."
+	maxNudges  = 3
+	maxRetries = 3 // per turn
+	maxWait    = 2 * time.Minute
+)
+
+// The possible values of Summary.Result.
+const (
+	Completed = "completed" // the model reported TASK COMPLETE
+	Failed    = "failed"    // the model reported TASK FAILED
+	Stopped   = "stopped"   // a limit, an error or an interruption ended the run
+)
+
+// Agent works on one task. All fields must be set before Run.
+type Agent struct {
+	Client          *llm.Client
+	Tools           *tools.Env
+	Ledger          *budget.Ledger
+	Log             *runlog.Log
+	Progress        io.Writer
+	MaxTurns        int
+	MaxOutputTokens int           // per reply, reasoning included
+	RetryDelay      time.Duration // doubles with every retry
+
+	messages []llm.Message
+	summary  runlog.Summary
+}
+
+// Run works on task until it is done or a limit is reached.
+func (a *Agent) Run(ctx context.Context, task string) runlog.Summary {
+	start := time.Now()
+	a.append(llm.Message{Role: "system", Content: &systemPrompt})
+	a.append(llm.Message{Role: "user", Content: &task})
+
+	a.summary.Result, a.summary.Reason = a.loop(ctx)
+	// Spending that was not recorded must not end as a success.
+	if err := a.Log.Err(); err != nil {
+		a.summary.Result, a.summary.Reason = Stopped, err.Error()
+	}
+
+	a.summary.StartedAt = start.UTC().Format(time.RFC3339)
+	a.summary.WallClockSeconds = time.Since(start).Seconds()
+	a.summary.EstimatedCostUSD = a.Ledger.Run()
+	a.summary.EstimatedAllRunsUSD = a.Ledger.Total()
+	return a.summary
+}
+
+func (a *Agent) loop(ctx context.Context) (result, reason string) {
+	nudges := 0
+	for a.summary.Turns < a.MaxTurns {
+		if ctx.Err() != nil {
+			return Stopped, "interrupted"
+		}
+		if err := a.Log.Err(); err != nil {
+			return Stopped, err.Error()
+		}
+		reply, err := a.ask(ctx)
+		if err != nil {
+			return Stopped, err.Error()
+		}
+		a.append(reply.Message)
+
+		if len(reply.Message.ToolCalls) > 0 {
+			a.runTools(ctx, reply.Message.ToolCalls)
+			continue
+		}
+
+		text := strings.TrimLeft(*reply.Message.Content, "#* \n")
+		switch {
+		case strings.HasPrefix(text, "TASK COMPLETE"):
+			a.summary.FinalMessage = text
+			return Completed, "the model reported the task complete"
+		case strings.HasPrefix(text, "TASK FAILED"):
+			a.summary.FinalMessage = text
+			return Failed, "the model reported that it could not finish"
+		case nudges == maxNudges:
+			return Stopped, "the model stopped working without a final answer"
+		}
+		nudges++
+		next := nudge
+		if reply.FinishReason == "length" {
+			next = cutOff
+		}
+		a.append(llm.Message{Role: "user", Content: &next})
+	}
+	return Stopped, fmt.Sprintf("reached the limit of %d turns", a.MaxTurns)
+}
+
+// ask sends the conversation and returns the model's reply. Failed attempts are
+// retried a few times. Every attempt, retries included, needs its own
+// reservation, so a retry can never spend money the budget does not have.
+func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
+	body, err := a.Client.Encode(llm.ChatRequest{
+		MaxTokens: a.MaxOutputTokens, Tools: tools.Definitions(), Messages: a.messages,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode request: %w", err)
+	}
+	for attempt := 1; ; attempt++ {
+		reply, err := a.attempt(ctx, body, attempt)
+		if err == nil {
+			a.summary.Turns++
+			return withDefaults(reply), nil
+		}
+		if attempt > maxRetries || ctx.Err() != nil || !worthRetrying(err) {
+			return nil, err
+		}
+		wait := retryWait(err, a.RetryDelay<<(attempt-1))
+		fmt.Fprintf(a.Progress, "request failed, retrying in %s: %v\n", wait, err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// attempt makes one paid request: reserve the worst case, send, settle, log.
+func (a *Agent) attempt(ctx context.Context, body []byte, number int) (*llm.ChatResponse, error) {
+	reserved, err := a.Ledger.Reserve(budget.WorstCase(len(body), a.MaxOutputTokens))
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	reply, sendErr := a.Client.Send(ctx, body)
+
+	record := runlog.Request{
+		Turn: a.summary.Turns + 1, Attempt: number, RequestBytes: len(body),
+		DurationMS:       time.Since(start).Milliseconds(),
+		EstimatedCostUSD: reserved.USD, CostBasis: runlog.BasisWorstCase,
+	}
+	a.summary.Requests++
+	if reply != nil {
+		a.summary.AddUsage(reply.Usage)
+		record.Usage, record.RawUsage = reply.Usage, reply.RawUsage
+		record.RespanLogID, record.FinishReason = reply.LogID, reply.FinishReason
+	}
+	var apiErr *llm.APIError
+	if errors.As(sendErr, &apiErr) {
+		record.RespanLogID = apiErr.LogID
+	}
+	if sendErr != nil {
+		record.Error = sendErr.Error()
+	}
+	if cost, ok := budget.Cost(record.Usage); ok {
+		record.EstimatedCostUSD, record.CostBasis = cost, runlog.BasisUsage
+	} else if sendErr != nil && !llm.MayBeBilled(sendErr) {
+		record.EstimatedCostUSD, record.CostBasis = 0, runlog.BasisNotBilled
+	}
+	a.Log.Request(record)
+	if err := a.Ledger.Settle(reserved, record.EstimatedCostUSD, record.CostBasis); err != nil {
+		return nil, err
+	}
+	a.printRequest(record)
+	return reply, sendErr
+}
+
+// worthRetrying is false for errors that would only repeat: a refused request
+// (other than for rate limits) or money that cannot be reserved or recorded.
+func worthRetrying(err error) bool {
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
+	}
+	return !errors.Is(err, budget.ErrExceeded) && !errors.Is(err, budget.ErrLedger)
+}
+
+func retryWait(err error, delay time.Duration) time.Duration {
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		delay = max(delay, apiErr.RetryAfter)
+	}
+	return min(delay, maxWait)
+}
+
+// withDefaults fills in what a reply may leave out but a later request needs.
+func withDefaults(reply *llm.ChatResponse) *llm.ChatResponse {
+	m := &reply.Message
+	m.Role = "assistant"
+	if m.Content == nil && len(m.ToolCalls) == 0 {
+		empty := "" // null is only valid next to tool calls
+		m.Content = &empty
+	}
+	return reply
+}
+
+// runTools runs every requested call and appends one result for each, in order.
+// The API rejects a history in which a tool call has no matching result.
+func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
+	for _, call := range calls {
+		start := time.Now()
+		out := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
+		a.append(llm.Message{Role: "tool", Content: &out, ToolCallID: call.ID})
+		a.summary.ToolCalls++
+		fmt.Fprintf(a.Progress, "  %s %s -> %s (%.1fs)\n", call.Function.Name, clip(call.Function.Arguments, 120),
+			clip(lastLine(out), 80), time.Since(start).Seconds())
+	}
+}
+
+// append is the only way a message enters the history.
+func (a *Agent) append(m llm.Message) {
+	a.messages = append(a.messages, m)
+	a.Log.Event("message", m)
+}
+
+func (a *Agent) printRequest(r runlog.Request) {
+	if r.Usage == nil {
+		fmt.Fprintf(a.Progress, "[turn %d] no usage reported, $%.4f (%s)\n", r.Turn, r.EstimatedCostUSD, r.CostBasis)
+		return
+	}
+	cache := "cache data not reported"
+	if r.Usage.CacheHitTokens != nil && r.Usage.CacheMissTokens != nil {
+		cache = fmt.Sprintf("hit %d, miss %d", *r.Usage.CacheHitTokens, *r.Usage.CacheMissTokens)
+	}
+	fmt.Fprintf(a.Progress, "[turn %d] in %d (%s), out %d, $%.4f, run total $%.4f\n", r.Turn, r.Usage.PromptTokens, cache,
+		r.Usage.CompletionTokens, r.EstimatedCostUSD, a.Ledger.Run())
+}
+
+// clip shortens s to one line of at most n bytes.
+func clip(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		return strings.ToValidUTF8(s[:n], "") + "..."
+	}
+	return s
+}
+
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	return s[strings.LastIndexByte(s, '\n')+1:]
+}

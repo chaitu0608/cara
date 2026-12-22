@@ -38,8 +38,12 @@ const (
 	outputPrice = 1.20
 )
 
-// ErrExceeded means a request was refused because it could break a limit.
-var ErrExceeded = errors.New("budget exceeded")
+var (
+	// ErrExceeded means a request was refused because it could break a limit.
+	ErrExceeded = errors.New("budget exceeded")
+	// ErrLedger means spending can no longer be recorded.
+	ErrLedger = errors.New("ledger write failed")
+)
 
 // WorstCase is the most one request can cost. A token covers at least one byte,
 // so the size of the request body bounds the prompt tokens, all assumed uncached.
@@ -170,7 +174,7 @@ func (l *Ledger) append(e entry) error {
 		err = l.file.Sync()
 	}
 	if err != nil {
-		l.failed = fmt.Errorf("ledger: %w", err)
+		l.failed = fmt.Errorf("%w: %w", ErrLedger, err)
 		return l.failed
 	}
 	l.total += e.USD

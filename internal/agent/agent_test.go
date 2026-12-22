@@ -1,0 +1,268 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chaitu0608/cara/internal/budget"
+	"github.com/chaitu0608/cara/internal/llm"
+	"github.com/chaitu0608/cara/internal/runlog"
+	"github.com/chaitu0608/cara/internal/tools"
+)
+
+// request is what the mock model received, with every message left as raw bytes.
+type request struct {
+	Tools    json.RawMessage   `json:"tools"`
+	Messages []json.RawMessage `json:"messages"`
+}
+
+// mockModel answers each request with the next scripted reply and records what
+// it was sent. A script entry is a status code or a reply body.
+type mockModel struct {
+	t        *testing.T
+	script   []any
+	requests []request
+}
+
+func (m *mockModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var req request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		m.t.Error(err)
+	}
+	m.requests = append(m.requests, req)
+	if len(m.requests) > len(m.script) {
+		m.t.Errorf("unexpected request %d", len(m.requests))
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("X-Respan-Log-Id", fmt.Sprintf("log-%d", len(m.requests)))
+	switch next := m.script[len(m.requests)-1].(type) {
+	case int:
+		w.WriteHeader(next)
+	case string:
+		io.WriteString(w, next)
+	}
+}
+
+const usageJSON = `{"prompt_tokens":1000,"completion_tokens":50,"prompt_cache_hit_tokens":900,"prompt_cache_miss_tokens":100}`
+
+func say(text string) string {
+	content, _ := json.Marshal(text)
+	return `{"choices":[{"message":{"role":"assistant","content":` + string(content) + `},"finish_reason":"stop"}],"usage":` + usageJSON + `}`
+}
+
+// callTools is a reply with one call for each name and arguments pair.
+func callTools(id string, pairs ...string) string {
+	var calls []string
+	for i := 0; i < len(pairs); i += 2 {
+		args, _ := json.Marshal(pairs[i+1])
+		calls = append(calls, fmt.Sprintf(`{"id":"%s_%d","type":"function","function":{"name":%q,"arguments":%s}}`, id, i/2, pairs[i], args))
+	}
+	return `{"choices":[{"message":{"role":"assistant","content":null,"reasoning_content":"thinking about ` + id + `","tool_calls":[` +
+		strings.Join(calls, ",") + `]},"finish_reason":"tool_calls"}],"usage":` + usageJSON + `}`
+}
+
+func newAgent(t *testing.T, script ...any) (*Agent, *mockModel) {
+	t.Helper()
+	model := &mockModel{t: t, script: script}
+	srv := httptest.NewServer(model)
+	t.Cleanup(srv.Close)
+	t.Setenv("RESPAN_API_KEY", "test-key-not-real")
+	client, err := llm.NewClient(llm.Endpoint{BaseURL: srv.URL, Model: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := tools.NewEnv(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(env.Cleanup)
+	ledger, err := budget.Open(filepath.Join(t.TempDir(), "ledger"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ledger.Close() })
+	log, err := runlog.Create(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Agent{Client: client, Tools: env, Ledger: ledger, Log: log, Progress: io.Discard,
+		MaxTurns: 20, MaxOutputTokens: 1000, RetryDelay: time.Millisecond}, model
+}
+
+// checkPairs fails if a tool call has no result right after it, or a result has
+// no call. The API rejects both.
+func checkPairs(t *testing.T, messages []json.RawMessage) {
+	t.Helper()
+	var waiting []string
+	for i, raw := range messages {
+		var m llm.Message
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Role == "tool" {
+			if len(waiting) == 0 || waiting[0] != m.ToolCallID {
+				t.Fatalf("message %d: result for %q, but waiting for %v", i, m.ToolCallID, waiting)
+			}
+			waiting = waiting[1:]
+			continue
+		}
+		if len(waiting) > 0 {
+			t.Fatalf("message %d: no result for calls %v", i, waiting)
+		}
+		for _, c := range m.ToolCalls {
+			waiting = append(waiting, c.ID)
+		}
+	}
+	if len(waiting) > 0 {
+		t.Fatalf("no result for calls %v", waiting)
+	}
+}
+
+func TestMultiTurnRun(t *testing.T) {
+	a, model := newAgent(t,
+		callTools("one", "write", `{"path":"hello.txt","content":"hello <world>\n"}`),
+		callTools("two", "bash", `{"command":"cat hello.txt"}`, "ls", `{}`),
+		callTools("three", "edit", `{"path":"hello.txt","old_text":"absent","new_text":"x"}`, "no_such_tool", `{}`, "bash", `{"command": broken`),
+		say("TASK COMPLETE\nMade hello.txt."),
+	)
+	s := a.Run(context.Background(), "make hello.txt")
+
+	if s.Result != Completed || s.Turns != 4 || s.ToolCalls != 6 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if data, err := os.ReadFile(filepath.Join(a.Tools.Root, "hello.txt")); err != nil || string(data) != "hello <world>\n" {
+		t.Errorf("hello.txt = %q, %v", data, err)
+	}
+	if s.InputTokens != 4000 || s.OutputTokens != 200 || s.CacheHitTokens != 3600 || s.CacheMissTokens != 400 || *s.CacheHitRate != 0.9 {
+		t.Errorf("totals = %+v", s)
+	}
+
+	for i, req := range model.requests {
+		checkPairs(t, req.Messages)
+		if i == 0 {
+			continue
+		}
+		prev := model.requests[i-1]
+		if !bytes.Equal(req.Tools, prev.Tools) {
+			t.Errorf("request %d: tool definitions changed", i)
+		}
+		for j, m := range prev.Messages {
+			if !bytes.Equal(m, req.Messages[j]) {
+				t.Errorf("request %d: message %d changed:\n%s\n%s", i, j, m, req.Messages[j])
+			}
+		}
+	}
+	last := fmt.Sprintf("%s", model.requests[3].Messages)
+	for _, want := range []string{"thinking about one", "exit 0", "old_text not found", "unknown tool", "invalid arguments JSON"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("history has no %q", want)
+		}
+	}
+}
+
+func TestSystemPromptHasNothingVolatile(t *testing.T) {
+	a, first := newAgent(t, say("TASK COMPLETE"))
+	a.Run(context.Background(), "task")
+	b, second := newAgent(t, say("TASK COMPLETE"))
+	b.Run(context.Background(), "task")
+	if !bytes.Equal(first.requests[0].Messages[0], second.requests[0].Messages[0]) || !bytes.Equal(first.requests[0].Tools, second.requests[0].Tools) {
+		t.Fatal("two runs sent different prefixes")
+	}
+	if strings.Contains(string(first.requests[0].Messages[0]), a.Tools.Root) {
+		t.Fatal("the system prompt contains the workspace path")
+	}
+}
+
+func TestHowRunsEnd(t *testing.T) {
+	cut := strings.Replace(say(""), `"stop"`, `"length"`, 1)
+	tests := []struct {
+		name           string
+		script         []any
+		result, reason string
+	}{
+		{"bold verdict", []any{say("**TASK COMPLETE**")}, Completed, "complete"},
+		{"gives up", []any{say("TASK FAILED: no network")}, Failed, "could not finish"},
+		{"nudged on", []any{say("What next?"), cut, say("TASK COMPLETE")}, Completed, "complete"},
+		{"never answers", []any{say("a"), say("b"), say("c"), say("d")}, Stopped, "without a final answer"},
+		{"refused", []any{401}, Stopped, "HTTP 401"},
+		{"keeps failing", []any{500, 502, 503, 500}, Stopped, "HTTP 500"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, model := newAgent(t, tt.script...)
+			s := a.Run(context.Background(), "task")
+			if s.Result != tt.result || !strings.Contains(s.Reason, tt.reason) {
+				t.Errorf("got %s (%s), want %s (%s)", s.Result, s.Reason, tt.result, tt.reason)
+			}
+			if len(model.requests) != len(tt.script) {
+				t.Errorf("%d requests, want %d", len(model.requests), len(tt.script))
+			}
+		})
+	}
+
+	a, _ := newAgent(t, callTools("x", "ls", `{}`), callTools("y", "ls", `{}`))
+	a.MaxTurns = 2
+	if s := a.Run(context.Background(), "task"); s.Result != Stopped || !strings.Contains(s.Reason, "2 turns") {
+		t.Errorf("turn limit: %s (%s)", s.Result, s.Reason)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b, _ := newAgent(t)
+	if s := b.Run(ctx, "task"); s.Result != Stopped || s.Requests != 0 {
+		t.Errorf("interrupted before starting: %+v", s)
+	}
+}
+
+func TestBudgetStopsTheRunBeforeSending(t *testing.T) {
+	a, model := newAgent(t)
+	a.MaxOutputTokens = 1_000_000 // could cost $1.20, over the $1 limit
+	s := a.Run(context.Background(), "task")
+	if s.Result != Stopped || !strings.Contains(s.Reason, "budget exceeded") || len(model.requests) != 0 {
+		t.Fatalf("%s (%s), %d requests", s.Result, s.Reason, len(model.requests))
+	}
+}
+
+func TestEveryAttemptIsAccountedFor(t *testing.T) {
+	noCache := `{"choices":[{"message":{"role":"assistant","content":"TASK COMPLETE"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50}}`
+	noChoices := `{"choices":[],"usage":` + usageJSON + `}`
+	a, _ := newAgent(t, 500, 429, noChoices, noCache)
+	s := a.Run(context.Background(), "task")
+	if s.Result != Completed || s.Turns != 1 || s.Requests != 4 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if s.InputTokens != 2000 || s.CacheHitTokens != 900 || s.CacheMissTokens != 100 || s.RepliesWithoutCacheData != 1 {
+		t.Errorf("totals = %+v", s)
+	}
+
+	data, err := os.ReadFile(filepath.Join(a.Log.Dir, "usage.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{runlog.BasisWorstCase, runlog.BasisNotBilled, runlog.BasisUsage, runlog.BasisUsage}
+	sum := 0.0
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r runlog.Request
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.CostBasis != want[i] || r.RespanLogID != fmt.Sprintf("log-%d", i+1) {
+			t.Errorf("request %d: basis %q, log ID %q", i+1, r.CostBasis, r.RespanLogID)
+		}
+		sum += r.EstimatedCostUSD
+	}
+	if diff := sum - s.EstimatedCostUSD; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("requests add up to $%v, summary says $%v", sum, s.EstimatedCostUSD)
+	}
+}
