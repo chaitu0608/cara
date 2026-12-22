@@ -47,7 +47,8 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	defer os.Remove(outFile.Name())
 	defer outFile.Close()
 
-	cmd := env.Sandbox.command("bash", "-c", a.Command)
+	// Without pipefail, a successful tail can conceal a failed build.
+	cmd := env.Sandbox.command("bash", "-o", "pipefail", "-c", a.Command)
 	cmd.Dir = env.Root
 	cmd.Env = commandEnv()
 	cmd.Stdout = outFile
@@ -60,21 +61,63 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	}
 	status := env.wait(ctx, cmd, timeout)
 
+	// A successful head can close its input early. Keep the exit code
+	// because SIGPIPE cannot safely be inferred from the number alone.
+	note := ""
+	if status == "exit 141" {
+		note = "[possible SIGPIPE: a reader such as head may have closed early]\n"
+	}
 	// Leave room for the status and the marker, so Call does not cut again.
-	body, err := readHeadTail(outFile, max(env.MaxOutput-len(status)-markerRoom, 0))
+	body, err := readHeadTail(outFile, max(env.MaxOutput-len(status)-len(note)-markerRoom, 0))
 	if err != nil {
 		return "", err
 	}
-	body = colorCode.ReplaceAllString(body, "")
+	if status == "exit 0" && searchCommand.MatchString(a.Command) {
+		body = shortSearchPaths(body)
+	}
 	if body == "" {
 		body = "(no output)"
 	}
-	return strings.TrimSuffix(body, "\n") + "\n[" + status + "]", nil
+	return strings.TrimSuffix(body, "\n") + "\n" + note + "[" + status + "]", nil
 }
 
-// colorCode matches terminal styling. It means nothing to the model but takes
-// several tokens each time, and some programs print it even when NO_COLOR is set.
 var colorCode = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// A numbered grep often repeats the same long absolute directory on
+// every line. Keep it once with an explicit legend. Never shorten the match.
+var searchCommand = regexp.MustCompile(`(?:^|[;&|\n])\s*grep\s+`)
+var searchLine = regexp.MustCompile("(?m)^/[^:\r\n]*/[^/:\r\n]+:[0-9]+:")
+
+func shortSearchPaths(body string) string {
+	const alias = "…/"
+	if strings.Contains(body, alias) {
+		return body
+	}
+	hits := searchLine.FindAllStringIndex(body, -1)
+	if len(hits) < 3 {
+		return body
+	}
+	base := body[hits[0][0]:hits[0][1]]
+	base = base[:strings.LastIndexByte(base, '/')+1]
+	for _, hit := range hits[1:] {
+		for !strings.HasPrefix(body[hit[0]:hit[1]], base) {
+			base = base[:strings.LastIndexByte(base[:len(base)-1], '/')+1]
+		}
+	}
+	if len(base) < 32 {
+		return body
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "[%s = %s]\n", alias, base)
+	pos := 0
+	for _, hit := range hits {
+		out.WriteString(body[pos:hit[0]])
+		out.WriteString(alias)
+		pos = hit[0] + len(base)
+	}
+	out.WriteString(body[pos:])
+	return out.String()
+}
 
 // wait waits for cmd, killing its process group on timeout or cancellation,
 // and describes how it ended.
@@ -134,9 +177,11 @@ func readHeadTail(f *os.File, max int) (string, error) {
 		return "", err
 	}
 	size := st.Size()
-	if size <= int64(max) {
+	// Clean ordinary logs before cutting them. Oversized logs still use
+	// two bounded reads, even for a multi-gigabyte build.
+	if size <= 4*int64(max) {
 		b, err := io.ReadAll(io.NewSectionReader(f, 0, size))
-		return string(b), err
+		return truncate(colorCode.ReplaceAllString(string(b), ""), max), err
 	}
 	head, tail := make([]byte, max/4), make([]byte, max-max/4)
 	if _, err := f.ReadAt(head, 0); err != nil {
@@ -146,7 +191,7 @@ func readHeadTail(f *os.File, max int) (string, error) {
 		return "", err
 	}
 	out := string(head) + fmt.Sprintf(cutMarker, size-int64(max)) + string(tail)
-	return strings.ToValidUTF8(out, ""), nil
+	return colorCode.ReplaceAllString(strings.ToValidUTF8(out, ""), ""), nil
 }
 
 // allowedEnv is an allowlist because credentials have too many names to filter

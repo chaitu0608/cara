@@ -378,3 +378,49 @@ func TestMacSandboxConfinesBash(t *testing.T) {
 		t.Fatal("workspace inside a denied path accepted")
 	}
 }
+
+func shellOutput(t *testing.T, command string) string {
+	t.Helper()
+	args, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newEnv(t).Call(context.Background(), "bash", string(args))
+}
+
+func TestFilteredFailure(t *testing.T) {
+	got := shellOutput(t, "(echo 'compilation failed' >&2; exit 101) 2>&1 | tail -n 5")
+	if got != "compilation failed\n[exit 101]" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestBashPipeClosedEarly(t *testing.T) {
+	got := shellOutput(t, "yes sample | head -n 1")
+	if !strings.HasPrefix(got, "sample\n") || !strings.Contains(got, "SIGPIPE") || !strings.HasSuffix(got, "[exit 141]") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestColorRemovalBeforeTruncation(t *testing.T) {
+	out := shellOutput(t, "printf '\\033[31mword\\033[0m%.0s' {1..450}; echo DIAGNOSTIC; exit 3")
+	if strings.Contains(out, "truncated") || strings.Contains(out, "\x1b") || !strings.HasSuffix(out, "DIAGNOSTIC\n[exit 3]") || strings.Count(out, "word") != 450 {
+		t.Fatalf("lost diagnostic or content, bytes %d", len(out))
+	}
+}
+
+func TestBashShowsCommonSearchDirectoryOnce(t *testing.T) {
+	cmd := `mkdir -p "$PWD/library/src" &&
+        printf 'a matching line\nanother matching line\n' > library/src/alpha &&
+        printf 'matching line again\n' > library/src/beta &&
+        grep -n matching "$PWD"/library/src/{alpha,beta}`
+	args, err := json.Marshal(map[string]string{"command": cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := newEnv(t).Call(context.Background(), "bash", string(args))
+	expected := "/library/src/]\n…/alpha:1:a matching line\n…/alpha:2:another matching line\n…/beta:1:matching line again\n[exit 0]"
+	if !strings.HasPrefix(got, "[…/ = /") || !strings.HasSuffix(got, expected) {
+		t.Fatalf("matching lines should keep their source and line number: %q", got)
+	}
+}
