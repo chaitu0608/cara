@@ -24,7 +24,7 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *llm.Client {
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	t.Setenv("RESPAN_API_KEY", testKey)
-	c, err := llm.NewClient(srv.URL + "/v1")
+	c, err := llm.NewClient(llm.Endpoint{BaseURL: srv.URL + "/v1", Model: "deepseek/deepseek-flash"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,15 @@ func reply(body string) http.HandlerFunc {
 }
 
 func userRequest(text string) llm.ChatRequest {
-	return llm.ChatRequest{Messages: []llm.Message{{Role: "user", Content: &text}}}
+	return llm.ChatRequest{MaxTokens: 100, Messages: []llm.Message{{Role: "user", Content: &text}}}
+}
+
+func chat(ctx context.Context, c *llm.Client, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	body, err := c.Encode(req)
+	if err != nil {
+		return nil, err
+	}
+	return c.Send(ctx, body)
 }
 
 func TestChatSendsRequestAndParsesReply(t *testing.T) {
@@ -53,7 +61,7 @@ func TestChatSendsRequestAndParsesReply(t *testing.T) {
 			"usage":{"prompt_tokens":12,"completion_tokens":9}}`)
 	})
 
-	resp, err := c.Chat(context.Background(), userRequest("hi"))
+	resp, err := chat(context.Background(), c, userRequest("hi"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +72,8 @@ func TestChatSendsRequestAndParsesReply(t *testing.T) {
 	if auth != "Bearer "+testKey {
 		t.Errorf("Authorization = %q", auth)
 	}
-	if body["model"] != "deepseek/deepseek-flash" {
-		t.Errorf("model = %v", body["model"])
+	if body["model"] != "deepseek/deepseek-flash" || body["max_tokens"] != 100.0 {
+		t.Errorf("model = %v, max_tokens = %v", body["model"], body["max_tokens"])
 	}
 	if resp.Message.Content == nil || *resp.Message.Content != "hello" || resp.FinishReason != "stop" {
 		t.Errorf("reply = %+v", resp)
@@ -77,7 +85,7 @@ func TestChatSendsRequestAndParsesReply(t *testing.T) {
 
 func TestNewClientRequiresAPIKey(t *testing.T) {
 	t.Setenv("RESPAN_API_KEY", "")
-	if _, err := llm.NewClient(llm.DefaultBaseURL); err == nil {
+	if _, err := llm.NewClient(llm.Endpoints["gateway"]); err == nil {
 		t.Fatal("want an error when RESPAN_API_KEY is empty")
 	}
 }
@@ -105,7 +113,7 @@ func TestToolCallMessageRoundTrips(t *testing.T) {
 		Name: "read", Description: "Read a file.", Parameters: json.RawMessage(`{"type":"object"}`),
 	}}}
 
-	resp, err := c.Chat(context.Background(), req)
+	resp, err := chat(context.Background(), c, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,16 +125,23 @@ func TestToolCallMessageRoundTrips(t *testing.T) {
 		t.Errorf("first call = %+v", calls[0])
 	}
 
-	result := "file contents"
-	req.Messages = append(req.Messages, resp.Message, llm.Message{Role: "tool", Content: &result, ToolCallID: "call_1"})
-	if _, err := c.Chat(context.Background(), req); err != nil {
+	contents, listing := "file contents", "a.txt"
+	req.Messages = append(req.Messages, resp.Message,
+		llm.Message{Role: "tool", Content: &contents, ToolCallID: "call_1"},
+		llm.Message{Role: "tool", Content: &listing, ToolCallID: "call_2"})
+	if _, err := chat(context.Background(), c, req); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(sent.Messages[1]); got != assistant {
 		t.Errorf("assistant message changed:\n got %s\nwant %s", got, assistant)
 	}
-	if got, want := string(sent.Messages[2]), `{"role":"tool","content":"file contents","tool_call_id":"call_1"}`; got != want {
-		t.Errorf("tool message = %s, want %s", got, want)
+	for i, want := range []string{
+		`{"role":"tool","content":"file contents","tool_call_id":"call_1"}`,
+		`{"role":"tool","content":"a.txt","tool_call_id":"call_2"}`,
+	} {
+		if got := string(sent.Messages[2+i]); got != want {
+			t.Errorf("tool message = %s, want %s", got, want)
+		}
 	}
 	if got, want := string(sent.Tools[0]), `{"type":"function","function":{"name":"read","description":"Read a file.","parameters":{"type":"object"}}}`; got != want {
 		t.Errorf("tool definition = %s, want %s", got, want)
@@ -163,7 +178,7 @@ func TestUsageDistinguishesZeroFromMissing(t *testing.T) {
 			if tt.usage != "" {
 				body += `,"usage":` + tt.usage
 			}
-			resp, err := newTestClient(t, reply(body+"}")).Chat(context.Background(), userRequest("hi"))
+			resp, err := chat(context.Background(), newTestClient(t, reply(body+"}")), userRequest("hi"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -187,7 +202,7 @@ func TestHTTPErrors(t *testing.T) {
 				w.WriteHeader(status)
 				io.WriteString(w, "gateway says no to "+testKey)
 			})
-			_, err := c.Chat(context.Background(), userRequest("hi"))
+			_, err := chat(context.Background(), c, userRequest("hi"))
 
 			var apiErr *llm.APIError
 			if !errors.As(err, &apiErr) {
@@ -215,7 +230,7 @@ func TestLongErrorBodyDoesNotLeakPartOfKey(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, body)
 		})
-		_, err := c.Chat(context.Background(), userRequest("hi"))
+		_, err := chat(context.Background(), c, userRequest("hi"))
 		if err == nil || strings.Contains(err.Error(), testKey[:4]) {
 			t.Fatalf("padding %d: error leaks part of the API key: %v", padding, err)
 		}
@@ -236,7 +251,7 @@ func TestUnusableReplies(t *testing.T) {
 				w.Header().Set("X-Respan-Log-Id", "log-bad")
 				io.WriteString(w, body)
 			})
-			_, err := c.Chat(context.Background(), userRequest("hi"))
+			_, err := chat(context.Background(), c, userRequest("hi"))
 			if err == nil {
 				t.Fatal("want an error")
 			}
@@ -251,13 +266,57 @@ func TestUnusableReplies(t *testing.T) {
 	}
 }
 
+func TestUnusableReplyKeepsUsage(t *testing.T) {
+	for _, choices := range []string{`[]`, `"broken"`, `null`} {
+		c := newTestClient(t, reply(`{"choices":`+choices+`,"usage":{"prompt_tokens":5,"completion_tokens":7}}`))
+		resp, err := chat(context.Background(), c, userRequest("hi"))
+		if err == nil || resp == nil || resp.Usage == nil || resp.Usage.CompletionTokens != 7 {
+			t.Errorf("choices %s: resp = %+v, err = %v", choices, resp, err)
+		}
+	}
+}
+
+func TestEncodeRequiresOutputLimit(t *testing.T) {
+	if _, err := newTestClient(t, reply("")).Encode(llm.ChatRequest{}); err == nil {
+		t.Fatal("a request without max_tokens has no cost bound and must be refused")
+	}
+}
+
+func TestMayBeBilled(t *testing.T) {
+	for status, want := range map[int]bool{307: false, 400: false, 401: false, 408: true, 429: false, 500: true, 502: true, 504: true} {
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) })
+		_, err := chat(context.Background(), c, userRequest("hi"))
+		if got := llm.MayBeBilled(err); got != want {
+			t.Errorf("HTTP %d: %v, want %v", status, got, want)
+		}
+	}
+
+	lost := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		panic(http.ErrAbortHandler) // the request arrived; the reply never does
+	})
+	if _, err := chat(context.Background(), lost, userRequest("hi")); !llm.MayBeBilled(err) {
+		t.Errorf("connection lost after sending: %v", err)
+	}
+
+	srv := httptest.NewServer(nil)
+	srv.Close() // nothing listens here any more
+	refused, err := llm.NewClient(llm.Endpoint{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat(context.Background(), refused, userRequest("hi")); err == nil || llm.MayBeBilled(err) {
+		t.Errorf("connection refused: %v", err)
+	}
+}
+
 func TestInterruptedReplyKeepsLogID(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Respan-Log-Id", "log-cut")
 		w.Header().Set("Content-Length", "100") // promise more than is sent
 		io.WriteString(w, `{"choices":[`)
 	})
-	_, err := c.Chat(context.Background(), userRequest("hi"))
+	_, err := chat(context.Background(), c, userRequest("hi"))
 	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "log-cut") {
 		t.Fatalf("err = %v, want an unexpected EOF with the log ID", err)
 	}
@@ -271,7 +330,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
 	})
 
-	_, err := c.Chat(context.Background(), userRequest("hi"))
+	_, err := chat(context.Background(), c, userRequest("hi"))
 	var apiErr *llm.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTemporaryRedirect {
 		t.Errorf("err = %v, want a 307 APIError", err)
@@ -298,7 +357,7 @@ func TestContextCancellation(t *testing.T) {
 		cancel()
 	}()
 
-	_, err := c.Chat(ctx, userRequest("hi"))
+	_, err := chat(ctx, c, userRequest("hi"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}

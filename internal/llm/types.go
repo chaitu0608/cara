@@ -40,18 +40,19 @@ type ToolFunction struct {
 	Parameters  json.RawMessage `json:"parameters"` // JSON Schema
 }
 
-// ChatRequest is the request body. Chat sets Model.
+// ChatRequest is the request body. Encode sets Model.
 type ChatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Tools    []Tool    `json:"tools,omitempty"`
+	Model     string    `json:"model"`
+	MaxTokens int       `json:"max_tokens"` // required: it bounds what a request can cost
+	Tools     []Tool    `json:"tools,omitempty"`
+	Messages  []Message `json:"messages"`
 }
 
-// ChatResponse is the useful part of one successful reply.
+// ChatResponse is the useful part of one reply.
 type ChatResponse struct {
 	Message      Message
 	FinishReason string
-	Usage        *Usage          // nil when the reply had no usage
+	Usage        *Usage          // nil when the reply had no readable usage
 	RawUsage     json.RawMessage // the usage object exactly as received
 	LogID        string          // X-Respan-Log-Id, or "" when the gateway did not send it
 }
