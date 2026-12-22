@@ -24,6 +24,9 @@ type Env struct {
 	Sandbox        *Sandbox      // nil: commands run unconfined
 	SearchURL      string        // web_search backend
 
+	// Redact removes secrets from what tools return. nil removes nothing.
+	Redact func(string) string
+
 	background []int // process groups still running after their command returned
 }
 
@@ -92,9 +95,17 @@ func (e *Env) Call(ctx context.Context, name, args string) Result {
 		if err != nil && err != errReported {
 			out = "ERROR: " + err.Error()
 		}
-		return Result{Text: truncate(out, e.MaxOutput), Failed: err != nil}
+		return Result{Text: truncate(e.redact(out), e.MaxOutput), Failed: err != nil}
 	}
 	return Result{Text: fmt.Sprintf("ERROR: unknown tool %q", name), Failed: true}
+}
+
+// redact must run before output is cut, or a part of a secret could stay.
+func (e *Env) redact(s string) string {
+	if e.Redact == nil {
+		return s
+	}
+	return e.Redact(s)
 }
 
 // checkRequired rejects a call that leaves out a required argument. Decoding

@@ -635,3 +635,19 @@ func TestMacSandboxProtectsTheToolchain(t *testing.T) {
 		t.Errorf("got:\n%s", out)
 	}
 }
+
+// Cutting output in the middle of the key must not leave a part of it behind.
+func TestSecretIsRemovedBeforeOutputIsCut(t *testing.T) {
+	env := newEnv(t)
+	const secret = "sk-0123456789abcdef"
+	env.Redact = func(s string) string { return strings.ReplaceAll(s, secret, "[REDACTED]") }
+	for before := 900; before < 1000; before += 6 { // around the cut at a quarter of MaxOutput
+		text := strings.Repeat("x", before) + secret + strings.Repeat("y", 9000)
+		os.WriteFile(filepath.Join(env.Root, "f"), []byte(text), 0o600)
+		for tool, args := range map[string]string{"bash": `{"command":"cat f"}`, "read": `{"path":"f"}`} {
+			if out := env.text(context.Background(), tool, args); strings.Contains(out, "sk-0") {
+				t.Fatalf("%s leaks a part of the key after %d bytes", tool, before)
+			}
+		}
+	}
+}

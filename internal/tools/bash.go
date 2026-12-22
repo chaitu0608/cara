@@ -88,7 +88,7 @@ func (e *Env) exec(ctx context.Context, timeout time.Duration, name string, args
 	}
 	status = e.wait(ctx, cmd, outFile, timeout)
 	// Leave room for the status and the marker, so Call does not cut again.
-	output, err = readHeadTail(outFile, max(e.MaxOutput-statusRoom-markerRoom, 0))
+	output, err = e.readHeadTail(outFile, max(e.MaxOutput-statusRoom-markerRoom, 0))
 	return output, status, err
 }
 
@@ -235,7 +235,7 @@ const (
 const maxTidied = 1 << 20
 
 // readHeadTail is truncate for a file: it never loads the middle of a huge one.
-func readHeadTail(f *os.File, max int) (string, error) {
+func (e *Env) readHeadTail(f *os.File, max int) (string, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return "", err
@@ -243,7 +243,7 @@ func readHeadTail(f *os.File, max int) (string, error) {
 	size := st.Size()
 	if size <= maxTidied {
 		b, err := io.ReadAll(io.NewSectionReader(f, 0, size))
-		return truncate(tidy(string(b)), max), err
+		return truncate(e.redact(tidy(string(b))), max), err
 	}
 	head, tail := make([]byte, max/4), make([]byte, max-max/4)
 	if _, err := f.ReadAt(head, 0); err != nil {

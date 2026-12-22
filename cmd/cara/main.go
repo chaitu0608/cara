@@ -130,6 +130,7 @@ func start(ctx context.Context, o options, stderr io.Writer) (*runlog.Summary, e
 		return nil, err
 	}
 	defer env.Cleanup()
+	env.Redact = client.Redact
 	ledger, err := budget.Open(o.ledger, o.budget)
 	if err != nil {
 		return nil, err

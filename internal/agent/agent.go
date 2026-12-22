@@ -167,7 +167,7 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 func (a *Agent) check(ctx context.Context) (output string, ok bool) {
 	args, _ := json.Marshal(map[string]any{"command": a.Verify, "timeout_seconds": int(a.Tools.MaxTimeout.Seconds())}) // always encodes
 	result := a.Tools.Call(ctx, "bash", string(args))
-	output, ok = a.Client.Redact(result.Text), !result.Failed
+	output, ok = result.Text, !result.Failed
 	if ctx.Err() == nil {
 		a.summary.Verified = &ok
 	}
@@ -329,7 +329,6 @@ func (a *Agent) runTools(ctx context.Context, reply *llm.ChatResponse) {
 		default:
 			result = a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
 		}
-		result.Text = a.Client.Redact(result.Text)
 		a.failed[call.ID] = result.Failed
 		if result.Failed {
 			a.summary.FailedToolCalls++

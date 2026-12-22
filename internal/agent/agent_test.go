@@ -102,6 +102,7 @@ func newAgent(t *testing.T, script ...any) (*Agent, *mockModel) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.Redact = client.Redact
 	t.Cleanup(env.Cleanup)
 	ledger, err := budget.Open(filepath.Join(t.TempDir(), "ledger"), 1)
 	if err != nil {
