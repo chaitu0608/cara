@@ -81,7 +81,37 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	return strings.TrimSuffix(body, "\n") + "\n" + note + "[" + status + "]", nil
 }
 
+// tidy removes what costs tokens but tells the model nothing. It runs before
+// output is cut to size, so that the space goes to content.
+func tidy(s string) string {
+	return backtrace.ReplaceAllStringFunc(colorCode.ReplaceAllString(s, ""), hideLibraryFrames)
+}
+
+// colorCode matches terminal styling, which some programs print even when
+// NO_COLOR is set.
 var colorCode = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// A Rust backtrace is a header followed directly by frames: a numbered symbol,
+// then usually the place it is at. Places in the project are relative.
+const backtraceHeader = "stack backtrace:\n"
+
+var (
+	stackFrame = regexp.MustCompile(` +\d+: .+\n(?: +at .+\n)?`)
+	backtrace  = regexp.MustCompile(backtraceHeader + `(?:` + stackFrame.String() + `)+`)
+)
+
+func hideLibraryFrames(trace string) string {
+	var own strings.Builder
+	for _, frame := range stackFrame.FindAllString(trace, -1) {
+		if strings.Contains(frame, " at ./") {
+			own.WriteString(frame)
+		}
+	}
+	if own.Len() == len(trace)-len(backtraceHeader) {
+		return trace
+	}
+	return "stack backtrace (library frames hidden):\n" + own.String()
+}
 
 // A numbered grep often repeats the same long absolute directory on
 // every line. Keep it once with an explicit legend. Never shorten the match.
@@ -170,6 +200,9 @@ func (e *Env) Cleanup() {
 // markerRoom covers cutMarker with any byte count, plus "\n[" and "]".
 const markerRoom = 64
 
+// maxTidied is the largest output that is read whole and tidied before it is cut.
+const maxTidied = 1 << 20
+
 // readHeadTail is truncate for a file: it never loads the middle of a huge one.
 func readHeadTail(f *os.File, max int) (string, error) {
 	st, err := f.Stat()
@@ -177,11 +210,9 @@ func readHeadTail(f *os.File, max int) (string, error) {
 		return "", err
 	}
 	size := st.Size()
-	// Clean ordinary logs before cutting them. Oversized logs still use
-	// two bounded reads, even for a multi-gigabyte build.
-	if size <= 4*int64(max) {
+	if size <= maxTidied {
 		b, err := io.ReadAll(io.NewSectionReader(f, 0, size))
-		return truncate(colorCode.ReplaceAllString(string(b), ""), max), err
+		return truncate(tidy(string(b)), max), err
 	}
 	head, tail := make([]byte, max/4), make([]byte, max-max/4)
 	if _, err := f.ReadAt(head, 0); err != nil {
@@ -191,7 +222,7 @@ func readHeadTail(f *os.File, max int) (string, error) {
 		return "", err
 	}
 	out := string(head) + fmt.Sprintf(cutMarker, size-int64(max)) + string(tail)
-	return colorCode.ReplaceAllString(strings.ToValidUTF8(out, ""), ""), nil
+	return tidy(strings.ToValidUTF8(out, "")), nil
 }
 
 // allowedEnv is an allowlist because credentials have too many names to filter

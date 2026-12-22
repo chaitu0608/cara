@@ -409,6 +409,62 @@ func TestColorRemovalBeforeTruncation(t *testing.T) {
 	}
 }
 
+// Loco turns backtraces on in tests, and one failure then prints dozens of
+// frames of library code. The message and the project's own frames must survive.
+func TestBashHidesLibraryStackFrames(t *testing.T) {
+	log := `running 1 test
+F
+---- requests::notes::can_create_note stdout ----
+thread 'requests::notes::can_create_note' (992333) panicked at tests/requests/notes.rs:56:9:
+assertion ` + "`left == right`" + ` failed
+  left: 500
+ right: 200
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/20ddd017/library/std/src/panicking.rs:676:5
+   1: core::panicking::assert_failed_inner
+   2: mod::requests::notes::can_create_note::{closure#0}
+             at ./tests/requests/notes.rs:56:9
+   3: tokio::runtime::runtime::Runtime::block_on
+             at /Users/me/.cargo/registry/src/index.crates.io-1949/tokio-1.55.0/src/runtime/runtime.rs:363:18
+note: Some details are omitted, run with ` + "`RUST_BACKTRACE=full`" + ` for a verbose backtrace.
+
+  12: not a stack frame
+test result: FAILED. 0 passed; 1 failed
+`
+	env := newEnv(t)
+	os.WriteFile(filepath.Join(env.Root, "log"), []byte(log), 0o600)
+	out := env.Call(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
+	want := log[:strings.Index(log, "stack backtrace:")] + `stack backtrace (library frames hidden):
+   2: mod::requests::notes::can_create_note::{closure#0}
+             at ./tests/requests/notes.rs:56:9
+` + log[strings.Index(log, "note: Some"):] + "[exit 101]"
+	if out != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+	if out := env.Call(context.Background(), "read", `{"path":"log"}`); !strings.Contains(out, "tokio::runtime") {
+		t.Error("read must show the file as it is")
+	}
+}
+
+// A failing test run can print far more than fits. Every failure should still
+// be there once the library frames are gone.
+func TestBashShowsEveryFailureOfALongTestRun(t *testing.T) {
+	env := newEnv(t)
+	var log strings.Builder
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&log, "thread 'test_%d' panicked at tests/a.rs:%d:9:\nstack backtrace:\n", i, i)
+		for f := 0; f < 100; f++ {
+			fmt.Fprintf(&log, "  %2d: tokio::runtime::poll\n             at /home/me/.cargo/registry/src/tokio-1.55.0/src/runtime/runtime.rs:%d:18\n", f, f)
+		}
+	}
+	os.WriteFile(filepath.Join(env.Root, "log"), []byte(log.String()), 0o600)
+	out := env.Call(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
+	if n := strings.Count(out, "panicked at"); n != 12 || strings.Contains(out, "truncated") {
+		t.Errorf("%d of 12 failures shown in %d bytes", n, len(out))
+	}
+}
+
 func TestBashShowsCommonSearchDirectoryOnce(t *testing.T) {
 	cmd := `mkdir -p "$PWD/library/src" &&
         printf 'a matching line\nanother matching line\n' > library/src/alpha &&
