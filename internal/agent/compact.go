@@ -148,10 +148,9 @@ func (r *record) addCall(f llm.FunctionCall, result string) {
 	var args struct{ Path, Command, Query, Pattern string }
 	json.Unmarshal([]byte(f.Arguments), &args) // on bad JSON the result explains the error
 
-	failed := strings.HasPrefix(result, "ERROR:") || f.Name == "bash" && !strings.HasSuffix(result, "[exit 0]")
 	outcome := "ok"
 	switch {
-	case failed:
+	case failed(f.Name, result):
 		outcome = "FAILED: " + clipStart(result, 600)
 	case f.Name == "bash":
 		outcome = clipStart(result, 200)

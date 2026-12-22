@@ -46,9 +46,6 @@ const (
 
 // Agent works on one task. All fields must be set before Run.
 type Agent struct {
-	StrictUsage     bool
-	previousFailure string
-	repeated        int
 	Client          *llm.Client
 	Tools           *tools.Env
 	Ledger          *budget.Ledger
@@ -58,12 +55,16 @@ type Agent struct {
 	MaxOutputTokens int           // per reply, reasoning included
 	CompactAt       int           // compact the conversation at this many tokens
 	RetryDelay      time.Duration // doubles with every retry
+	StrictUsage     bool          // stop when a reply's usage is missing or inconsistent
 
 	messages []llm.Message
 	summary  runlog.Summary
 
 	promptTokens int // size of the last prompt
 	newBytes     int // appended since then
+
+	lastFailure string // last failed tool call and its result
+	repeats     int    // how many times in a row it happened
 
 	record          record
 	compacted       bool // messages holds a progress record
@@ -265,25 +266,38 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
 	for _, call := range calls {
 		start := time.Now()
 		out := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
-		if strings.HasPrefix(out, "ERROR:") || call.Function.Name == "bash" && !strings.HasSuffix(out, "[exit 0]") {
-			failure := call.Function.Name + "\x00" + call.Function.Arguments + "\x00" + out
-			if a.previousFailure != failure {
-				a.previousFailure = failure
-				a.repeated = 0
-			}
-			a.repeated++
-			if a.repeated == 3 {
-				out = "Repeated failure. Check the cause or change approach before retrying.\n" + out
-			}
-		} else {
-			a.previousFailure = ""
-			a.repeated = 0
-		}
+		out = a.noteRepeats(call.Function, out)
 		a.append(llm.Message{Role: "tool", Content: &out, ToolCallID: call.ID})
 		a.summary.ToolCalls++
 		fmt.Fprintf(a.Progress, "  %s %s -> %s (%.1fs)\n", call.Function.Name, clip(call.Function.Arguments, 120),
 			clip(lastLine(out), 80), time.Since(start).Seconds())
 	}
+}
+
+// failed reports whether result is that of an unsuccessful call. Errors start
+// with "ERROR:", and bash output ends with the exit status.
+func failed(tool, result string) bool {
+	return strings.HasPrefix(result, "ERROR:") || tool == "bash" && !strings.HasSuffix(result, "[exit 0]")
+}
+
+// noteRepeats adds a warning to result when the same call has just failed in the
+// same way for the third time, so the model does not spend the budget in a circle.
+func (a *Agent) noteRepeats(f llm.FunctionCall, result string) string {
+	failure := f.Name + "\x00" + f.Arguments + "\x00" + result
+	switch {
+	case !failed(f.Name, result):
+		a.lastFailure, a.repeats = "", 0
+		return result
+	case failure != a.lastFailure:
+		a.lastFailure, a.repeats = failure, 0
+	}
+	a.repeats++
+	if a.repeats != 3 {
+		return result
+	}
+	// The first line stays first and the exit status last: failed needs them.
+	first, rest, _ := strings.Cut(result, "\n")
+	return strings.TrimSuffix(first+"\n[Repeated failure: this exact call failed 3 times. Find the cause or change approach.]\n"+rest, "\n")
 }
 
 // append adds a message to the end of the history. Only compact changes what is

@@ -129,3 +129,26 @@ func TestRecordStaysBounded(t *testing.T) {
 		t.Fatalf("%d bytes, %d dropped, %d kept", len(text), r.dropped, len(r.steps))
 	}
 }
+
+// The warning about a repeated failure must not make the failure look like a
+// success to the progress record.
+func TestRecordKeepsRepeatedFailuresAsFailures(t *testing.T) {
+	edit := `{"path":"missing.rs","old_text":"a","new_text":"b"}`
+	script := []any{callTools("a", "edit", edit), callTools("b", "edit", edit), callTools("c", "edit", edit)}
+	for i := 0; i < 4; i++ {
+		script = append(script, callTools(fmt.Sprintf("w%d", i), "write", `{"path":"big.txt","content":"`+strings.Repeat("words ", 1500)+`"}`))
+	}
+	a, model := newAgent(t, append(script, say("TASK COMPLETE"))...)
+	model.measure = true
+	a.CompactAt = 8000
+	if s := a.Run(context.Background(), "task"); s.Compactions == 0 {
+		t.Fatal("the conversation was not compacted")
+	}
+	var rec llm.Message
+	if err := json.Unmarshal(model.requests[len(model.requests)-1].Messages[2], &rec); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(*rec.Content, "missing.rs -> FAILED"); n != 3 || strings.Contains(*rec.Content, "- missing.rs\n") {
+		t.Errorf("%d of 3 failed edits recorded as failures:\n%s", n, *rec.Content)
+	}
+}
