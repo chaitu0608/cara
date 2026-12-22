@@ -210,6 +210,8 @@ func TestHowRunsEnd(t *testing.T) {
 		{"bold verdict", []any{say("**TASK COMPLETE**")}, Completed, "complete"},
 		{"gives up", []any{say("TASK FAILED: no network")}, Failed, "could not finish"},
 		{"nudged on", []any{say("What next?"), cut, say("TASK COMPLETE")}, Completed, "complete"},
+		{"talks between steps", []any{say("a"), callTools("x", "ls", `{}`), say("b"), callTools("y", "ls", `{}`), say("c"), callTools("z", "ls", `{}`), say("d"), say("TASK COMPLETE")}, Completed, "complete"},
+		{"cut short by the provider", []any{strings.Replace(say("TASK COMPLETE"), `"stop"`, `"insufficient_system_resource"`, 1), say("TASK COMPLETE")}, Completed, "complete"},
 		{"never answers", []any{say("a"), say("b"), say("c"), say("d")}, Stopped, "without a final answer"},
 		{"refused", []any{401}, Stopped, "HTTP 401"},
 		{"keeps failing", []any{500, 502, 503, 500}, Stopped, "HTTP 500"},
@@ -394,5 +396,101 @@ func TestFailedCheckGoesBackToTheModel(t *testing.T) {
 	c, _ := newAgent(t, say("TASK COMPLETE"))
 	if s := c.Run(context.Background(), "task"); s.Result != Completed || s.Verified != nil {
 		t.Errorf("without a check: %+v", s)
+	}
+}
+
+// An interruption stops the whole reply, not only the call it arrives in.
+func TestNothingRunsAfterAnInterruption(t *testing.T) {
+	a, _ := newAgent(t, callTools("x", "bash", `{"command":"echo > started; sleep 5"}`, "write", `{"path":"late.txt","content":"x"}`))
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			if _, err := os.Stat(filepath.Join(a.Tools.Root, "started")); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	s := a.Run(ctx, "task")
+	if _, err := os.Stat(filepath.Join(a.Tools.Root, "late.txt")); err == nil || s.Result != Stopped {
+		t.Errorf("%s, and a call after the interruption ran: %v", s.Result, err == nil)
+	}
+
+	// An interrupted check has no outcome.
+	b, _ := newAgent(t, say("TASK COMPLETE"))
+	b.Verify = "sleep 5"
+	ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if s := b.Run(ctx, "task"); s.Result != Stopped || s.Verified != nil {
+		t.Errorf("interrupted check: %s, verified %v", s.Result, s.Verified)
+	}
+}
+
+// Without this the model sees only a JSON error and sends the same thing again.
+func TestCallCutOffAtTheTokenLimit(t *testing.T) {
+	cut := strings.Replace(callTools("w", "ls", `{}`, "write", `{"path":"big.rs","content":"fn ma`), `"tool_calls"}`, `"length"}`, 1)
+	a, m := newAgent(t, cut, say("TASK COMPLETE"))
+	a.Run(context.Background(), "task")
+	msgs := m.requests[1].Messages
+	checkPairs(t, msgs)
+	if last := string(msgs[len(msgs)-1]); !strings.Contains(last, "output token limit") {
+		t.Errorf("told only: %s", last)
+	}
+	if first := string(msgs[len(msgs)-2]); !strings.Contains(first, "(empty)") {
+		t.Errorf("the complete call did not run: %s", first)
+	}
+}
+
+// Commands can find the key, for example in a shell profile. It must reach
+// neither the model nor the log.
+func TestKeyIsRemovedFromToolOutput(t *testing.T) {
+	a, m := newAgent(t, callTools("x", "bash", `{"command":"echo key=test-key-not-''real"}`), say("TASK COMPLETE"))
+	a.Verify = "echo test-key-not-''real; exit 1"
+	a.MaxTurns = 3
+	m.script = append(m.script, say("TASK COMPLETE"))
+	a.Run(context.Background(), "task")
+	log, _ := os.ReadFile(filepath.Join(a.Log.Dir, "transcript.jsonl"))
+	if strings.Contains(string(log), "test-key-not-real") || strings.Contains(fmt.Sprintf("%s", m.requests), "test-key-not-real") {
+		t.Error("the API key got through")
+	}
+	if !strings.Contains(string(log), "key=[REDACTED]") {
+		t.Error("the rest of the output is gone")
+	}
+}
+
+// The log alone must answer what ran, how long it took and what failed.
+func TestTranscriptDescribesTheRun(t *testing.T) {
+	a, _ := newAgent(t, callTools("x", "bash", `{"command":"sleep 0.1; exit 3"}`, "ls", `{}`), say("TASK COMPLETE"))
+	s := a.Run(context.Background(), "task")
+	if s.FailedToolCalls != 1 {
+		t.Errorf("%d failed calls in the summary, want 1", s.FailedToolCalls)
+	}
+	data, _ := os.ReadFile(filepath.Join(a.Log.Dir, "transcript.jsonl"))
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e struct {
+			Event string
+			Data  struct {
+				Turn       int
+				ID, Name   string
+				Failed     bool
+				DurationMS int64 `json:"duration_ms"`
+				MaxTurns   int   `json:"max_turns"`
+				Tools      []llm.Tool
+			}
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatal(err)
+		}
+		switch d := e.Data; e.Event {
+		case "start":
+			got = append(got, fmt.Sprintf("start %d %v", d.MaxTurns, len(d.Tools) > 0))
+		case "tool":
+			got = append(got, fmt.Sprintf("tool %d %s %s %v %v", d.Turn, d.ID, d.Name, d.Failed, d.DurationMS >= 100))
+		}
+	}
+	if want := "start 20 true|tool 1 x_0 bash true true|tool 1 x_1 ls false false"; strings.Join(got, "|") != want {
+		t.Errorf("got  %s\nwant %s", strings.Join(got, "|"), want)
 	}
 }

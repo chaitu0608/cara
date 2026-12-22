@@ -162,3 +162,12 @@ func TestRecordKeepsMessagesFromTheHarness(t *testing.T) {
 		t.Errorf("record:\n%s", text)
 	}
 }
+
+// A long check command must not push its error out of the record.
+func TestRecordKeepsTheEndOfALongHarnessMessage(t *testing.T) {
+	told := fmt.Sprintf(checkFailed, strings.Repeat("long check command ", 60), "error[E0308]: mismatched types\n[exit 101]")
+	text := record{}.with([]llm.Message{{Role: "user", Content: &told}}, nil).String()
+	if !strings.Contains(text, "The task is not complete") || !strings.Contains(text, "E0308") {
+		t.Errorf("record:\n%s", text)
+	}
+}

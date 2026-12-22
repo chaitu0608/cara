@@ -123,7 +123,7 @@ func (r record) with(messages []llm.Message, failed map[string]bool) record {
 	}
 	for _, m := range messages {
 		if m.Role == "user" {
-			r.steps = append(r.steps, "Harness: "+clip(*m.Content, 400))
+			r.steps = append(r.steps, "Harness: "+clipMiddle(*m.Content, 150, 600))
 		}
 		if m.Role != "assistant" {
 			continue
@@ -169,7 +169,7 @@ func (r *record) addCall(f llm.FunctionCall, result string, failed bool) {
 
 func (r record) String() string {
 	var b strings.Builder
-	b.WriteString("PROGRESS RECORD. Your earlier steps on this task were removed to save space. They are done; do not repeat them. Read a file again if you need its exact contents.\n")
+	b.WriteString("PROGRESS RECORD. Your earlier steps on this task were removed to save space. Do not repeat what worked. Read a file again if you need its exact contents.\n")
 	if len(r.files) > 0 {
 		b.WriteString("\nFiles you wrote or edited:\n- " + strings.Join(r.files, "\n- ") + "\n")
 	}
@@ -181,6 +181,15 @@ func (r record) String() string {
 		b.WriteString("- " + s + "\n")
 	}
 	return b.String()
+}
+
+// clipMiddle keeps the first head and the last tail bytes of s, on one line.
+func clipMiddle(s string, head, tail int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= head+tail {
+		return s
+	}
+	return strings.ToValidUTF8(s[:head]+"..."+s[len(s)-tail:], "")
 }
 
 // clipStart is clip for output, where the end matters most.

@@ -16,13 +16,15 @@ type Summary struct {
 
 	Endpoint         string  `json:"endpoint"`
 	Model            string  `json:"model"`
+	Revision         string  `json:"revision,omitempty"` // commit CARA was built from
 	StartedAt        string  `json:"started_at"`
 	WallClockSeconds float64 `json:"wall_clock_seconds"`
 
-	Turns       int `json:"turns"`
-	Requests    int `json:"requests"` // turns plus failed attempts
-	ToolCalls   int `json:"tool_calls"`
-	Compactions int `json:"compactions"`
+	Turns           int `json:"turns"`
+	Requests        int `json:"requests"` // turns plus failed attempts
+	ToolCalls       int `json:"tool_calls"`
+	FailedToolCalls int `json:"failed_tool_calls"`
+	Compactions     int `json:"compactions"`
 
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
@@ -77,10 +79,10 @@ Result:          %s (%s)
 Cache hit rate:  %s
 Input tokens:    %d
 Output tokens:   %d
-Turns:           %d (%d requests, %d tool calls, %d compactions)
+Turns:           %d (%d requests, %d tool calls of which %d failed, %d compactions)
 Wall clock:      %.0fs
 Estimated cost:  $%.4f this run, $%.4f all runs (peak list prices, not the gateway's bill)
 Endpoint:        %s, model %s
-`, s.Result, s.Reason, rate, s.InputTokens, s.OutputTokens, s.Turns, s.Requests, s.ToolCalls, s.Compactions,
+`, s.Result, s.Reason, rate, s.InputTokens, s.OutputTokens, s.Turns, s.Requests, s.ToolCalls, s.FailedToolCalls, s.Compactions,
 		s.WallClockSeconds, s.EstimatedCostUSD, s.EstimatedAllRunsUSD, s.Endpoint, s.Model)
 }

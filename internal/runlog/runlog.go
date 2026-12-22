@@ -48,21 +48,27 @@ type Log struct {
 // Create makes a new directory for a run under parent.
 func Create(parent string) (*Log, error) {
 	dir := filepath.Join(parent, time.Now().Format("20060102-150405"))
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Mkdir(dir, 0o755); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		return nil, err
 	}
 	l := &Log{Dir: dir}
 	var err error
-	if l.transcript, err = os.Create(filepath.Join(dir, "transcript.jsonl")); err != nil {
+	if l.transcript, err = create(filepath.Join(dir, "transcript.jsonl")); err != nil {
 		return nil, err
 	}
-	if l.usage, err = os.Create(filepath.Join(dir, "usage.jsonl")); err != nil {
+	if l.usage, err = create(filepath.Join(dir, "usage.jsonl")); err != nil {
 		return nil, err
 	}
 	return l, nil
+}
+
+// create makes a file only this user can read: the logs hold whatever the model
+// read and wrote.
+func create(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
 // Event appends one line to the transcript.
@@ -97,7 +103,7 @@ func (l *Log) Finish(s Summary) error {
 	}
 	l.transcript.Close()
 	l.usage.Close()
-	return os.WriteFile(filepath.Join(l.Dir, "summary.json"), append(data, '\n'), 0o644)
+	return os.WriteFile(filepath.Join(l.Dir, "summary.json"), append(data, '\n'), 0o600)
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }

@@ -79,3 +79,20 @@ func TestLogFiles(t *testing.T) {
 		t.Error("a failed write was not reported")
 	}
 }
+
+// A transcript holds everything the model read, so other users must not see it.
+func TestLogsArePrivate(t *testing.T) {
+	l, err := Create(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Finish(Summary{}); err != nil {
+		t.Fatal(err)
+	}
+	filepath.WalkDir(l.Dir, func(p string, d os.DirEntry, err error) error {
+		if st, _ := d.Info(); err != nil || st.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s: mode %v, %v", p, st.Mode(), err)
+		}
+		return nil
+	})
+}

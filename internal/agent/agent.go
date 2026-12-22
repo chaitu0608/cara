@@ -33,12 +33,16 @@ var systemPrompt string
 const (
 	nudge       = "No human is available to answer. Continue working on the task. When it is fully done and verified, reply starting with TASK COMPLETE; if it is impossible, reply starting with TASK FAILED."
 	cutOff      = "Your previous reply was cut off at the output token limit. Think briefly, then make the next tool call or give the final answer."
+	cutOffCall  = "ERROR: your reply reached the output token limit in the middle of this call, so it did not run. Do it in smaller parts, for example write a large file as a short version and extend it with edit."
 	checkFailed = "The task is not complete. The harness ran its own check and it failed. Fix the cause in the project, verify it, then reply starting with TASK COMPLETE again.\n\nCheck: %s\n\n%s"
 	maxNudges   = 3
 	maxChecks   = 3
 	maxRetries  = 3       // per turn
 	maxContext  = 990_000 // prompt bytes plus reply tokens; a larger request is refused before it costs anything
 	maxWait     = 2 * time.Minute
+
+	// MaxCompactAt keeps compaction ahead of maxContext.
+	MaxCompactAt = 300_000
 )
 
 // The possible values of Summary.Result.
@@ -80,6 +84,10 @@ type Agent struct {
 func (a *Agent) Run(ctx context.Context, task string) runlog.Summary {
 	start := time.Now()
 	a.failed, a.stuck = map[string]bool{}, map[string]failure{}
+	a.Log.Event("start", map[string]any{
+		"max_turns": a.MaxTurns, "max_output_tokens": a.MaxOutputTokens, "compact_at": a.CompactAt,
+		"strict_usage": a.StrictUsage, "verify": a.Verify, "tools": tools.Definitions(),
+	})
 	a.append(llm.Message{Role: "system", Content: &systemPrompt})
 	a.append(llm.Message{Role: "user", Content: &task})
 
@@ -113,7 +121,8 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 		a.append(reply.Message)
 
 		if len(reply.Message.ToolCalls) > 0 {
-			a.runTools(ctx, reply.Message.ToolCalls)
+			a.runTools(ctx, reply)
+			nudges = 0
 			continue
 		}
 
@@ -122,7 +131,7 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 		case strings.HasPrefix(text, "TASK COMPLETE"):
 			a.summary.FinalMessage = text
 			if a.Verify == "" {
-				return Completed, "the model reported the task complete"
+				return Completed, "the model reported the task complete; nothing checked it"
 			}
 			checks++
 			out, ok := a.check(ctx)
@@ -154,11 +163,14 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 }
 
 // check runs the Verify command with the same limits as the model's own commands.
+// A check that was interrupted has no outcome.
 func (a *Agent) check(ctx context.Context) (output string, ok bool) {
-	args, _ := json.Marshal(map[string]any{"command": a.Verify, "timeout_seconds": 900}) // always encodes
+	args, _ := json.Marshal(map[string]any{"command": a.Verify, "timeout_seconds": int(a.Tools.MaxTimeout.Seconds())}) // always encodes
 	result := a.Tools.Call(ctx, "bash", string(args))
-	output, ok = result.Text, !result.Failed
-	a.summary.Verified = &ok
+	output, ok = a.Client.Redact(result.Text), !result.Failed
+	if ctx.Err() == nil {
+		a.summary.Verified = &ok
+	}
 	a.Log.Event("check", map[string]any{"command": a.Verify, "output": output, "passed": ok})
 	fmt.Fprintf(a.Progress, "  check -> %s\n", clip(lastLine(output), 80))
 	return output, ok
@@ -305,11 +317,27 @@ func (a *Agent) fillIn(m *llm.Message) {
 
 // runTools runs every requested call and appends one result for each, in order.
 // The API rejects a history in which a tool call has no matching result.
-func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
-	for _, call := range calls {
+func (a *Agent) runTools(ctx context.Context, reply *llm.ChatResponse) {
+	for _, call := range reply.Message.ToolCalls {
 		start := time.Now()
-		result := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
+		var result tools.Result
+		switch {
+		case ctx.Err() != nil:
+			result = tools.Result{Text: "ERROR: interrupted before this call ran", Failed: true}
+		case reply.FinishReason == "length" && !json.Valid([]byte(call.Function.Arguments)):
+			result = tools.Result{Text: cutOffCall, Failed: true}
+		default:
+			result = a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
+		}
+		result.Text = a.Client.Redact(result.Text)
 		a.failed[call.ID] = result.Failed
+		if result.Failed {
+			a.summary.FailedToolCalls++
+		}
+		a.Log.Event("tool", map[string]any{
+			"turn": a.summary.Turns, "id": call.ID, "name": call.Function.Name, "failed": result.Failed,
+			"duration_ms": time.Since(start).Milliseconds(), "result_bytes": len(result.Text),
+		})
 		out := a.noteRepeats(call.Function, result)
 		a.append(llm.Message{Role: "tool", Content: &out, ToolCallID: call.ID})
 		a.summary.ToolCalls++
