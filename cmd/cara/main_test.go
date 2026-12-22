@@ -6,9 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/chaitu0608/cara/internal/llm"
 )
@@ -42,6 +46,8 @@ func TestExitStatus(t *testing.T) {
 		{"budget above the credit", "k", "", "d", []string{"-budget", "6"}, exitSetup, "at most $5.00"},
 		{"no key", "", "", "e", nil, exitSetup, "RESPAN_API_KEY"},
 		{"used workspace", "k", "", "used", nil, exitSetup, "not empty"},
+		{"existing files", "k", "TASK COMPLETE", "used", []string{"-existing"}, exitCompleted, "completed"},
+		{"threshold above the context", "k", "", "i", []string{"-context-threshold", "900000"}, exitSetup, "context-threshold"},
 		{"unknown endpoint", "k", "", "f", []string{"-endpoint", "https://example.com"}, exitSetup, "unknown endpoint"},
 	}
 	for _, tt := range tests {
@@ -58,5 +64,49 @@ func TestExitStatus(t *testing.T) {
 				t.Errorf("output has no %q:\n%s", tt.output, out.String())
 			}
 		})
+	}
+}
+
+// Closing the terminal sends SIGHUP. Servers the model left running must not
+// outlive the run.
+func TestHangupCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "ws", "pid")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sleep 60 > /dev/null 2>&1 & echo $! > pid; sleep 20\"}"}}]}}]}`)
+	}))
+	defer srv.Close()
+	real := llm.Endpoints["gateway"]
+	llm.Endpoints["gateway"] = llm.Endpoint{BaseURL: srv.URL, Model: "test"}
+	defer func() { llm.Endpoints["gateway"] = real }()
+	t.Setenv("RESPAN_API_KEY", "k")
+	task := filepath.Join(dir, "task.md")
+	os.WriteFile(task, []byte("do it"), 0o600)
+
+	guard := make(chan os.Signal, 1) // keeps the test alive if run ignores the signal
+	signal.Notify(guard, syscall.SIGHUP)
+	defer signal.Stop(guard)
+	go func() {
+		for {
+			if data, _ := os.ReadFile(pidFile); len(data) > 0 {
+				syscall.Kill(os.Getpid(), syscall.SIGHUP)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	var out bytes.Buffer
+	start := time.Now()
+	code := run([]string{"-task", task, "-workspace", filepath.Join(dir, "ws"), "-runs", filepath.Join(dir, "runs"), "-ledger", filepath.Join(dir, "ledger"), "-max-turns", "1"}, &out, &out)
+	if code != exitUnfinished || time.Since(start) > 10*time.Second {
+		t.Errorf("exit status %d after %s:\n%s", code, time.Since(start), out.String())
+	}
+	data, _ := os.ReadFile(pidFile)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	for i := 0; i < 40 && syscall.Kill(pid, 0) == nil; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pid == 0 || syscall.Kill(pid, 0) == nil {
+		t.Errorf("background process %d still runs", pid)
 	}
 }
