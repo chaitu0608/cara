@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -38,39 +39,16 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	}
 	timeout = min(timeout, env.MaxTimeout)
 
-	// Output goes to a file, not a pipe. A background server inherits stdout
-	// and would hold a pipe open, so the command would never seem to finish.
-	outFile, err := os.CreateTemp("", "cara-bash-*.out")
+	// Without pipefail, a successful tail can conceal a failed build.
+	body, status, err := env.exec(ctx, timeout, "bash", "-o", "pipefail", "-c", a.Command)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(outFile.Name())
-	defer outFile.Close()
-
-	// Without pipefail, a successful tail can conceal a failed build.
-	cmd := env.Sandbox.command("bash", "-o", "pipefail", "-c", a.Command)
-	cmd.Dir = env.Root
-	cmd.Env = commandEnv()
-	cmd.Stdout = outFile
-	cmd.Stderr = outFile
-	// A process group of its own, so the command and its children can be
-	// killed together.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	status := env.wait(ctx, cmd, timeout)
-
 	// A successful head can close its input early. Keep the exit code
 	// because SIGPIPE cannot safely be inferred from the number alone.
 	note := ""
 	if status == "exit 141" {
 		note = "[possible SIGPIPE: a reader such as head may have closed early]\n"
-	}
-	// Leave room for the status and the marker, so Call does not cut again.
-	body, err := readHeadTail(outFile, max(env.MaxOutput-len(status)-len(note)-markerRoom, 0))
-	if err != nil {
-		return "", err
 	}
 	if status == "exit 0" && searchCommand.MatchString(a.Command) {
 		body = shortSearchPaths(body)
@@ -78,7 +56,40 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	if body == "" {
 		body = "(no output)"
 	}
-	return strings.TrimSuffix(body, "\n") + "\n" + note + "[" + status + "]", nil
+	out := strings.TrimSuffix(body, "\n") + "\n" + note + "[" + status + "]"
+	if status != "exit 0" {
+		return out, errReported
+	}
+	return out, nil
+}
+
+// exec runs a program in the workspace. It returns the start and the end of the
+// combined output, and how the program ended: "exit N" or what killed it.
+func (e *Env) exec(ctx context.Context, timeout time.Duration, name string, args ...string) (output, status string, err error) {
+	// Output goes to a file, not a pipe. A background server inherits stdout
+	// and would hold a pipe open, so the command would never seem to finish.
+	outFile, err := os.CreateTemp("", "cara-*.out")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.Remove(outFile.Name())
+	defer outFile.Close()
+
+	cmd := e.Sandbox.command(name, args...)
+	cmd.Dir = e.Root
+	cmd.Env = commandEnv()
+	cmd.Stdout = outFile
+	cmd.Stderr = outFile
+	// A process group of its own, so the command and its children can be
+	// killed together.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return "", "", err
+	}
+	status = e.wait(ctx, cmd, outFile, timeout)
+	// Leave room for the status and the marker, so Call does not cut again.
+	output, err = readHeadTail(outFile, max(e.MaxOutput-statusRoom-markerRoom, 0))
+	return output, status, err
 }
 
 // tidy removes what costs tokens but tells the model nothing. It runs before
@@ -92,18 +103,19 @@ func tidy(s string) string {
 var colorCode = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 // A Rust backtrace is a header followed directly by frames: a numbered symbol,
-// then usually the place it is at. Places in the project are relative.
+// then usually the place it is at.
 const backtraceHeader = "stack backtrace:\n"
 
 var (
 	stackFrame = regexp.MustCompile(` +\d+: .+\n(?: +at .+\n)?`)
 	backtrace  = regexp.MustCompile(backtraceHeader + `(?:` + stackFrame.String() + `)+`)
+	libraryAt  = regexp.MustCompile(` at (?:/rustc/|\S*/\.cargo/|\S*/\.rustup/)`)
 )
 
 func hideLibraryFrames(trace string) string {
 	var own strings.Builder
 	for _, frame := range stackFrame.FindAllString(trace, -1) {
-		if strings.Contains(frame, " at ./") {
+		if strings.Contains(frame, " at ") && !libraryAt.MatchString(frame) {
 			own.WriteString(frame)
 		}
 	}
@@ -149,31 +161,48 @@ func shortSearchPaths(body string) string {
 	return out.String()
 }
 
-// wait waits for cmd, killing its process group on timeout or cancellation,
-// and describes how it ended.
-func (e *Env) wait(ctx context.Context, cmd *exec.Cmd, timeout time.Duration) string {
+// maxSpool is the most output a command may write before it is stopped, so that
+// a runaway one cannot fill the disk.
+const maxSpool = 100 << 20
+
+// wait waits for cmd, killing its process group on timeout, cancellation or
+// runaway output, and describes how it ended.
+func (e *Env) wait(ctx context.Context, cmd *exec.Cmd, out *os.File, timeout time.Duration) string {
 	group := cmd.Process.Pid
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	kill := func(why string) string {
+		syscall.Kill(-group, syscall.SIGKILL)
+		<-done
+		return why + ", process killed"
+	}
 
-	select {
-	case err := <-done:
-		if groupAlive(group) {
-			e.background = append(e.background, group)
+	deadline := time.After(timeout)
+	size := time.NewTicker(100 * time.Millisecond)
+	defer size.Stop()
+	for {
+		select {
+		case err := <-done:
+			// Group IDs are reused, so forget those that ended: Cleanup must
+			// never signal a stranger.
+			e.background = slices.DeleteFunc(append(e.background, group), func(g int) bool { return !groupAlive(g) })
+			var exit *exec.ExitError
+			if err != nil && !errors.As(err, &exit) {
+				return "error: " + err.Error()
+			}
+			if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				return "killed by signal: " + ws.Signal().String()
+			}
+			return fmt.Sprintf("exit %d", cmd.ProcessState.ExitCode())
+		case <-deadline:
+			return kill(fmt.Sprintf("TIMED OUT after %s", timeout))
+		case <-ctx.Done():
+			return kill("interrupted")
+		case <-size.C:
+			if st, err := out.Stat(); err == nil && st.Size() > maxSpool {
+				return kill(fmt.Sprintf("more than %d MB of output", maxSpool>>20))
+			}
 		}
-		var exit *exec.ExitError
-		if err != nil && !errors.As(err, &exit) {
-			return "error: " + err.Error()
-		}
-		return fmt.Sprintf("exit %d", cmd.ProcessState.ExitCode())
-	case <-time.After(timeout):
-		syscall.Kill(-group, syscall.SIGKILL)
-		<-done
-		return fmt.Sprintf("TIMED OUT after %s, process killed", timeout)
-	case <-ctx.Done():
-		syscall.Kill(-group, syscall.SIGKILL)
-		<-done
-		return "interrupted, process killed"
 	}
 }
 
@@ -197,8 +226,10 @@ func (e *Env) Cleanup() {
 	e.background = nil
 }
 
-// markerRoom covers cutMarker with any byte count, plus "\n[" and "]".
-const markerRoom = 64
+const (
+	markerRoom = 64  // covers cutMarker with any byte count, plus "\n[" and "]"
+	statusRoom = 100 // covers any status and the SIGPIPE note
+)
 
 // maxTidied is the largest output that is read whole and tidied before it is cut.
 const maxTidied = 1 << 20

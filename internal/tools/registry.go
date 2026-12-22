@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,6 +50,15 @@ type spec struct {
 	run         func(ctx context.Context, env *Env, args json.RawMessage) (string, error)
 }
 
+// Result is the outcome of one tool call.
+type Result struct {
+	Text   string // what the model sees
+	Failed bool
+}
+
+// errReported is returned by a tool that failed and whose output says why.
+var errReported = errors.New("failed")
+
 // specs is in the order the model sees. The definitions are part of the cached
 // prompt prefix, so the order must not change during a run.
 var specs = []spec{readSpec, writeSpec, editSpec, bashSpec, grepSpec, findSpec, lsSpec, webSearchSpec}
@@ -64,9 +74,9 @@ func Definitions() []llm.Tool {
 	return defs
 }
 
-// Call runs one tool. Failures come back as text starting with "ERROR:", so
-// the model can read them and react.
-func (e *Env) Call(ctx context.Context, name, args string) string {
+// Call runs one tool. A failure is explained in the text, so that the model can
+// read it and react.
+func (e *Env) Call(ctx context.Context, name, args string) Result {
 	for _, s := range specs {
 		if s.name != name {
 			continue
@@ -74,13 +84,36 @@ func (e *Env) Call(ctx context.Context, name, args string) string {
 		if strings.TrimSpace(args) == "" {
 			args = "{}"
 		}
-		out, err := s.run(ctx, e, json.RawMessage(args))
-		if err != nil {
+		err := s.checkRequired(args)
+		out := ""
+		if err == nil {
+			out, err = s.run(ctx, e, json.RawMessage(args))
+		}
+		if err != nil && err != errReported {
 			out = "ERROR: " + err.Error()
 		}
-		return truncate(out, e.MaxOutput)
+		return Result{Text: truncate(out, e.MaxOutput), Failed: err != nil}
 	}
-	return fmt.Sprintf("ERROR: unknown tool %q", name)
+	return Result{Text: fmt.Sprintf("ERROR: unknown tool %q", name), Failed: true}
+}
+
+// checkRequired rejects a call that leaves out a required argument. Decoding
+// alone would turn it into an empty string, and write would empty the file.
+func (s spec) checkRequired(args string) error {
+	var schema struct{ Required []string }
+	if err := json.Unmarshal([]byte(s.params), &schema); err != nil {
+		return err
+	}
+	var given map[string]*json.RawMessage // nil for null
+	if err := decode(json.RawMessage(args), &given); err != nil {
+		return err
+	}
+	for _, name := range schema.Required {
+		if given[name] == nil {
+			return fmt.Errorf("argument %q is missing", name)
+		}
+	}
+	return nil
 }
 
 // resolve maps a path from the model to a real path inside the workspace.

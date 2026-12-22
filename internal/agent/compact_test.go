@@ -122,7 +122,7 @@ func TestRecordStaysBounded(t *testing.T) {
 		r = r.with([]llm.Message{
 			{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c", Function: llm.FunctionCall{Name: "bash", Arguments: args}}}},
 			{Role: "tool", ToolCallID: "c", Content: &out},
-		})
+		}, map[string]bool{"c": true})
 	}
 	text := r.String()
 	if len(text) > maxRecordBytes+1000 || !strings.Contains(text, "echo 499") || r.dropped+len(r.steps) != 500 {
@@ -157,7 +157,7 @@ func TestRecordKeepsRepeatedFailuresAsFailures(t *testing.T) {
 // result, so the record has to carry it.
 func TestRecordKeepsMessagesFromTheHarness(t *testing.T) {
 	said, told := "TASK COMPLETE", "The task is not complete. The harness ran its own check and it failed."
-	text := record{}.with([]llm.Message{{Role: "assistant", Content: &said}, {Role: "user", Content: &told}}).String()
+	text := record{}.with([]llm.Message{{Role: "assistant", Content: &said}, {Role: "user", Content: &told}}, nil).String()
 	if !strings.Contains(text, "- You said: TASK COMPLETE\n- Harness: "+told+"\n") {
 		t.Errorf("record:\n%s", text)
 	}

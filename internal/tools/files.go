@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,11 +31,14 @@ var readSpec = spec{
 		if err != nil {
 			return "", err
 		}
-		data, err := os.ReadFile(p)
+		text, err := readText(p)
 		if err != nil {
 			return "", err
 		}
-		lines := strings.Split(string(data), "\n")
+		if text == "" {
+			return "(empty file)", nil
+		}
+		lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 		a.Offset = max(a.Offset, 1)
 		if a.Limit < 1 {
 			a.Limit = defaultReadLines
@@ -45,13 +49,43 @@ var readSpec = spec{
 		end := min(a.Offset-1+a.Limit, len(lines))
 		var b strings.Builder
 		for i := a.Offset - 1; i < end; i++ {
-			fmt.Fprintf(&b, "%5d\t%s\n", i+1, lines[i])
+			line := fmt.Sprintf("%5d\t%s\n", i+1, lines[i])
+			if b.Len() > 0 && b.Len()+len(line) > env.MaxOutput-markerRoom {
+				end = i // stop at a whole line, so the next read can continue there
+				break
+			}
+			b.WriteString(line)
 		}
 		if end < len(lines) {
 			fmt.Fprintf(&b, "[showing lines %d-%d of %d; use offset to read more]\n", a.Offset, end, len(lines))
 		}
 		return b.String(), nil
 	},
+}
+
+const maxReadFile = 10 << 20
+
+// readText returns the contents of a text file. Anything else is refused: a
+// named pipe would block forever, and binary data is useless to the model.
+func readText(p string) (string, error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", p)
+	}
+	if st.Size() > maxReadFile {
+		return "", fmt.Errorf("%s has %d MB; use bash to look at a part of it", p, st.Size()>>20)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", fmt.Errorf("%s is a binary file", p)
+	}
+	return string(data), nil
 }
 
 var writeSpec = spec{
@@ -100,11 +134,10 @@ var editSpec = spec{
 		if err != nil {
 			return "", err
 		}
-		data, err := os.ReadFile(p)
+		s, err := readText(p)
 		if err != nil {
 			return "", err
 		}
-		s := string(data)
 		switch n := strings.Count(s, a.OldText); n {
 		case 0:
 			return "", fmt.Errorf("old_text not found in %s; read the file again, whitespace must match exactly", env.rel(p))
@@ -147,16 +180,20 @@ var findSpec = spec{
 		var out []string
 		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				if p == root {
+					return err
+				}
+				return nil // skip what cannot be read
 			}
 			if d.IsDir() && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			if ok, _ := filepath.Match(a.Pattern, d.Name()); ok {
-				out = append(out, env.rel(p))
-				if len(out) >= maxListed {
+				if len(out) == maxListed {
+					out = append(out, "[more files omitted; narrow the pattern or path]")
 					return fs.SkipAll
 				}
+				out = append(out, env.rel(p))
 			}
 			return nil
 		})

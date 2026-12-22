@@ -31,22 +31,27 @@ func newEnv(t *testing.T) *Env {
 	return env
 }
 
+// text is Call for tests that only look at what the model would see.
+func (e *Env) text(ctx context.Context, name, args string) string {
+	return e.Call(ctx, name, args).Text
+}
+
 func TestWriteReadEdit(t *testing.T) {
 	env := newEnv(t)
 	ctx := context.Background()
-	if out := env.Call(ctx, "write", `{"path":"a/b.txt","content":"one\ntwo\ntwo\n"}`); !strings.HasPrefix(out, "wrote") {
+	if out := env.text(ctx, "write", `{"path":"a/b.txt","content":"one\ntwo\ntwo\n"}`); !strings.HasPrefix(out, "wrote") {
 		t.Fatal(out)
 	}
-	if out := env.Call(ctx, "read", `{"path":"a/b.txt"}`); !strings.Contains(out, "    2\ttwo") {
+	if out := env.text(ctx, "read", `{"path":"a/b.txt"}`); !strings.Contains(out, "    2\ttwo") {
 		t.Fatal(out)
 	}
-	if out := env.Call(ctx, "edit", `{"path":"a/b.txt","old_text":"two","new_text":"x"}`); !strings.Contains(out, "occurs 2 times") {
+	if out := env.text(ctx, "edit", `{"path":"a/b.txt","old_text":"two","new_text":"x"}`); !strings.Contains(out, "occurs 2 times") {
 		t.Fatal("ambiguous edit should fail:", out)
 	}
-	if out := env.Call(ctx, "edit", `{"path":"a/b.txt","old_text":"nope","new_text":"x"}`); !strings.Contains(out, "not found") {
+	if out := env.text(ctx, "edit", `{"path":"a/b.txt","old_text":"nope","new_text":"x"}`); !strings.Contains(out, "not found") {
 		t.Fatal(out)
 	}
-	if out := env.Call(ctx, "edit", `{"path":"a/b.txt","old_text":"one\n","new_text":"1\n"}`); !strings.HasPrefix(out, "edited") {
+	if out := env.text(ctx, "edit", `{"path":"a/b.txt","old_text":"one\n","new_text":"1\n"}`); !strings.HasPrefix(out, "edited") {
 		t.Fatal(out)
 	}
 	data, _ := os.ReadFile(filepath.Join(env.Root, "a/b.txt"))
@@ -58,7 +63,7 @@ func TestWriteReadEdit(t *testing.T) {
 func TestPathsStayInWorkspace(t *testing.T) {
 	env := newEnv(t)
 	for _, p := range []string{"../x", "/etc/passwd", "a/../../x"} {
-		out := env.Call(context.Background(), "read", `{"path":"`+p+`"}`)
+		out := env.text(context.Background(), "read", `{"path":"`+p+`"}`)
 		if !strings.Contains(out, "outside the workspace") {
 			t.Errorf("%s: %s", p, out)
 		}
@@ -68,11 +73,11 @@ func TestPathsStayInWorkspace(t *testing.T) {
 func TestBashExitCodeAndTimeout(t *testing.T) {
 	env := newEnv(t)
 	ctx := context.Background()
-	if out := env.Call(ctx, "bash", `{"command":"echo hi; exit 3"}`); !strings.Contains(out, "hi") || !strings.HasSuffix(out, "[exit 3]") {
+	if out := env.text(ctx, "bash", `{"command":"echo hi; exit 3"}`); !strings.Contains(out, "hi") || !strings.HasSuffix(out, "[exit 3]") {
 		t.Fatal(out)
 	}
 	start := time.Now()
-	out := env.Call(ctx, "bash", `{"command":"sleep 30","timeout_seconds":1}`)
+	out := env.text(ctx, "bash", `{"command":"sleep 30","timeout_seconds":1}`)
 	if !strings.Contains(out, "TIMED OUT") || time.Since(start) > 5*time.Second {
 		t.Fatal(out)
 	}
@@ -81,7 +86,7 @@ func TestBashExitCodeAndTimeout(t *testing.T) {
 func TestBashBackgroundProcessDoesNotHang(t *testing.T) {
 	env := newEnv(t)
 	start := time.Now()
-	out := env.Call(context.Background(), "bash", `{"command":"nohup sleep 30 > /dev/null 2>&1 & echo started"}`)
+	out := env.text(context.Background(), "bash", `{"command":"nohup sleep 30 > /dev/null 2>&1 & echo started"}`)
 	if !strings.Contains(out, "started") || time.Since(start) > 3*time.Second {
 		t.Fatal(out, time.Since(start))
 	}
@@ -93,7 +98,7 @@ func TestBashBackgroundedListDoesNotHold(t *testing.T) {
 	env := newEnv(t)
 	os.Mkdir(filepath.Join(env.Root, "app"), 0o755)
 	start := time.Now()
-	out := env.Call(context.Background(), "bash", `{"command":"cd app && nohup sleep 30 > server.log 2>&1 &\necho started"}`)
+	out := env.text(context.Background(), "bash", `{"command":"cd app && nohup sleep 30 > server.log 2>&1 &\necho started"}`)
 	if !strings.Contains(out, "started") || !strings.HasSuffix(out, "[exit 0]") || time.Since(start) > 2*time.Second {
 		t.Fatal(out, time.Since(start))
 	}
@@ -101,7 +106,7 @@ func TestBashBackgroundedListDoesNotHold(t *testing.T) {
 
 func TestBashCapsHugeOutput(t *testing.T) {
 	env := newEnv(t)
-	out := env.Call(context.Background(), "bash", `{"command":"echo FIRST; yes x | head -c 20000000; echo; echo LAST"}`)
+	out := env.text(context.Background(), "bash", `{"command":"echo FIRST; yes x | head -c 20000000; echo; echo LAST"}`)
 	if !strings.Contains(out, "FIRST") || !strings.Contains(out, "LAST") || len(out) > 5000 {
 		t.Fatal(len(out), out[:100])
 	}
@@ -110,7 +115,7 @@ func TestBashCapsHugeOutput(t *testing.T) {
 // Some programs, such as servers with a colored log, ignore NO_COLOR.
 func TestBashRemovesColorCodes(t *testing.T) {
 	env := newEnv(t)
-	out := env.Call(context.Background(), "bash", `{"command":"printf '\\033[2m12:00\\033[0m \\033[1;31mERROR\\033[0m app: port 5150 in use [E98]\\n'; exit 1"}`)
+	out := env.text(context.Background(), "bash", `{"command":"printf '\\033[2m12:00\\033[0m \\033[1;31mERROR\\033[0m app: port 5150 in use [E98]\\n'; exit 1"}`)
 	if want := "12:00 ERROR app: port 5150 in use [E98]\n[exit 1]"; out != want {
 		t.Fatalf("got %q, want %q", out, want)
 	}
@@ -125,8 +130,8 @@ func TestCargoReportsResultsWithoutProgress(t *testing.T) {
 	env := newEnv(t)
 	env.DefaultTimeout, env.MaxTimeout = time.Minute, time.Minute
 	ctx := context.Background()
-	env.Call(ctx, "write", `{"path":"Cargo.toml","content":"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"}`)
-	env.Call(ctx, "write", `{"path":"tests/sum.rs","content":"#[test]\nfn adds() { assert_eq!(demo::add(1, 2), 3); }\n#[test]\nfn adds_zero() { assert_eq!(demo::add(1, 0), 1); }\n"}`)
+	env.text(ctx, "write", `{"path":"Cargo.toml","content":"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"}`)
+	env.text(ctx, "write", `{"path":"tests/sum.rs","content":"#[test]\nfn adds() { assert_eq!(demo::add(1, 2), 3); }\n#[test]\nfn adds_zero() { assert_eq!(demo::add(1, 0), 1); }\n"}`)
 
 	for _, tt := range []struct {
 		name, body, command string
@@ -138,8 +143,8 @@ func TestCargoReportsResultsWithoutProgress(t *testing.T) {
 		{"passing tests", "a + b", "cargo test", []string{"test result: ok. 2 passed; 0 failed", "[exit 0]"}},
 		{"details on request", "a + b", "cargo test -v", []string{"Running", "test adds ... ok"}},
 	} {
-		env.Call(ctx, "write", `{"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { `+tt.body+` }\n"}`)
-		out := env.Call(ctx, "bash", `{"command":"`+tt.command+`"}`)
+		env.text(ctx, "write", `{"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { `+tt.body+` }\n"}`)
+		out := env.text(ctx, "bash", `{"command":"`+tt.command+`"}`)
 		for _, want := range tt.want {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s: no %q in:\n%s", tt.name, want, out)
@@ -167,7 +172,7 @@ func TestTruncationKeepsTextValid(t *testing.T) {
 	for tool, args := range map[string]string{"read": `{"path":"long.txt"}`, "bash": `{"command":"cat long.txt"}`} {
 		for cut := 0; cut < 12; cut++ { // move the cuts through every byte of a character
 			env.MaxOutput = 4000 + cut
-			out := env.Call(context.Background(), tool, args)
+			out := env.text(context.Background(), tool, args)
 			if !utf8.ValidString(out) || !strings.Contains(out, "bytes truncated") {
 				t.Fatalf("%s, cap %d: invalid or not truncated", tool, env.MaxOutput)
 			}
@@ -182,7 +187,7 @@ func TestBashReportsRealTruncatedBytes(t *testing.T) {
 	env := newEnv(t)
 	marker := regexp.MustCompile(`\n\.\.\. \[(\d+) bytes truncated\] \.\.\.\n`)
 	for _, size := range []int{env.MaxOutput - 5, env.MaxOutput, env.MaxOutput + 1, 100000} {
-		out := env.Call(context.Background(), "bash", fmt.Sprintf(`{"command":"head -c %d /dev/zero | tr '\\0' x"}`, size))
+		out := env.text(context.Background(), "bash", fmt.Sprintf(`{"command":"head -c %d /dev/zero | tr '\\0' x"}`, size))
 		if len(out) > env.MaxOutput {
 			t.Errorf("size %d: result is %d bytes, cap %d", size, len(out), env.MaxOutput)
 		}
@@ -219,7 +224,7 @@ func TestDefinitionsAreStable(t *testing.T) {
 func TestInvalidCallsReturnErrorsToTheModel(t *testing.T) {
 	env := newEnv(t)
 	for _, call := range [][2]string{{"bash", `{"command":`}, {"nope", `{}`}, {"read", ``}, {"bash", `{}`}, {"web_search", `{}`}} {
-		if out := env.Call(context.Background(), call[0], call[1]); !strings.HasPrefix(out, "ERROR:") {
+		if out := env.text(context.Background(), call[0], call[1]); !strings.HasPrefix(out, "ERROR:") {
 			t.Errorf("%s %s: %q", call[0], call[1], out)
 		}
 	}
@@ -228,15 +233,15 @@ func TestInvalidCallsReturnErrorsToTheModel(t *testing.T) {
 func TestGrepFindLs(t *testing.T) {
 	env := newEnv(t)
 	ctx := context.Background()
-	env.Call(ctx, "write", `{"path":"src/a.rs","content":"fn main() {}\n"}`)
-	env.Call(ctx, "write", `{"path":"target/b.rs","content":"fn main() {}\n"}`)
-	if out := env.Call(ctx, "grep", `{"pattern":"fn main"}`); out != "src/a.rs:1:fn main() {}" {
+	env.text(ctx, "write", `{"path":"src/a.rs","content":"fn main() {}\n"}`)
+	env.text(ctx, "write", `{"path":"target/b.rs","content":"fn main() {}\n"}`)
+	if out := env.text(ctx, "grep", `{"pattern":"fn main"}`); out != "src/a.rs:1:fn main() {}" {
 		t.Errorf("grep: %q", out)
 	}
-	if out := env.Call(ctx, "find", `{"pattern":"*.rs"}`); out != "src/a.rs" {
+	if out := env.text(ctx, "find", `{"pattern":"*.rs"}`); out != "src/a.rs" {
 		t.Errorf("find: %q", out)
 	}
-	if out := env.Call(ctx, "ls", `{}`); out != "src/\ntarget/" {
+	if out := env.text(ctx, "ls", `{}`); out != "src/\ntarget/" {
 		t.Errorf("ls: %q", out)
 	}
 }
@@ -266,7 +271,7 @@ func TestWebSearch(t *testing.T) {
 		{429, "", "ERROR: web search: HTTP 429"},
 	} {
 		status, reply = tt.status, tt.reply
-		if out := env.Call(context.Background(), "web_search", `{"query":"loco docs"}`); out != tt.want {
+		if out := env.text(context.Background(), "web_search", `{"query":"loco docs"}`); out != tt.want {
 			t.Errorf("got %q, want %q", out, tt.want)
 		}
 	}
@@ -275,7 +280,7 @@ func TestWebSearch(t *testing.T) {
 // A background process that ignores SIGTERM must still be gone after Cleanup.
 func TestCleanupKillsProcessesThatIgnoreTerm(t *testing.T) {
 	env := newEnv(t)
-	out := env.Call(context.Background(), "bash", `{"command":"(trap '' TERM; sleep 60) > /dev/null 2>&1 &\necho $!"}`)
+	out := env.text(context.Background(), "bash", `{"command":"(trap '' TERM; sleep 60) > /dev/null 2>&1 &\necho $!"}`)
 	pid, err := strconv.Atoi(strings.TrimSpace(strings.SplitN(out, "\n", 2)[0]))
 	if err != nil {
 		t.Fatal(out)
@@ -307,7 +312,7 @@ func TestSymlinkEscapeRefused(t *testing.T) {
 		{"edit", `{"path":"link/secret.txt","old_text":"s3cret","new_text":"x"}`},
 		{"ls", `{"path":"link"}`},
 	} {
-		if out := env.Call(context.Background(), call.tool, call.args); strings.Contains(out, "s3cret") || !strings.Contains(out, "outside the workspace") {
+		if out := env.text(context.Background(), call.tool, call.args); strings.Contains(out, "s3cret") || !strings.Contains(out, "outside the workspace") {
 			t.Errorf("%s %s: %q", call.tool, call.args, out)
 		}
 	}
@@ -317,7 +322,7 @@ func TestSymlinkEscapeRefused(t *testing.T) {
 	// A symlink that stays inside the workspace is fine.
 	os.WriteFile(filepath.Join(env.Root, "real.txt"), []byte("ok"), 0o600)
 	os.Symlink("real.txt", filepath.Join(env.Root, "alias.txt"))
-	if out := env.Call(context.Background(), "read", `{"path":"alias.txt"}`); !strings.Contains(out, "ok") {
+	if out := env.text(context.Background(), "read", `{"path":"alias.txt"}`); !strings.Contains(out, "ok") {
 		t.Fatal(out)
 	}
 }
@@ -329,7 +334,7 @@ func TestSubprocessEnvIsAllowlisted(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	env := newEnv(t)
-	out := env.Call(context.Background(), "bash", `{"command":"env"}`)
+	out := env.text(context.Background(), "bash", `{"command":"env"}`)
 	for _, leak := range []string{"SSH_AUTH_SOCK", "AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS", "DOCKER_HOST", "RESPAN", "PASSWORD"} {
 		if strings.Contains(out, leak) {
 			t.Errorf("%s reached the subprocess", leak)
@@ -356,7 +361,7 @@ func TestMacSandboxConfinesBash(t *testing.T) {
 	env.Sandbox = sb
 	home, _ := os.UserHomeDir()
 	homeFile := filepath.Join(home, ".cara-sandbox-test")
-	out := env.Call(context.Background(), "bash", `{"command":"cat `+secret+`/s.txt; echo x > `+homeFile+`; echo ok > inside.txt && cat inside.txt; ls ~/.ssh"}`)
+	out := env.text(context.Background(), "bash", `{"command":"cat `+secret+`/s.txt; echo x > `+homeFile+`; echo ok > inside.txt && cat inside.txt; ls ~/.ssh"}`)
 	if strings.Contains(out, "s3cret") {
 		t.Fatal("read a denied path:", out)
 	}
@@ -385,7 +390,7 @@ func shellOutput(t *testing.T, command string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newEnv(t).Call(context.Background(), "bash", string(args))
+	return newEnv(t).text(context.Background(), "bash", string(args))
 }
 
 func TestFilteredFailure(t *testing.T) {
@@ -434,7 +439,7 @@ test result: FAILED. 0 passed; 1 failed
 `
 	env := newEnv(t)
 	os.WriteFile(filepath.Join(env.Root, "log"), []byte(log), 0o600)
-	out := env.Call(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
+	out := env.text(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
 	want := log[:strings.Index(log, "stack backtrace:")] + `stack backtrace (library frames hidden):
    2: mod::requests::notes::can_create_note::{closure#0}
              at ./tests/requests/notes.rs:56:9
@@ -442,7 +447,7 @@ test result: FAILED. 0 passed; 1 failed
 	if out != want {
 		t.Errorf("got:\n%s\nwant:\n%s", out, want)
 	}
-	if out := env.Call(context.Background(), "read", `{"path":"log"}`); !strings.Contains(out, "tokio::runtime") {
+	if out := env.text(context.Background(), "read", `{"path":"log"}`); !strings.Contains(out, "tokio::runtime") {
 		t.Error("read must show the file as it is")
 	}
 }
@@ -459,7 +464,7 @@ func TestBashShowsEveryFailureOfALongTestRun(t *testing.T) {
 		}
 	}
 	os.WriteFile(filepath.Join(env.Root, "log"), []byte(log.String()), 0o600)
-	out := env.Call(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
+	out := env.text(context.Background(), "bash", `{"command":"cat log; exit 101"}`)
 	if n := strings.Count(out, "panicked at"); n != 12 || strings.Contains(out, "truncated") {
 		t.Errorf("%d of 12 failures shown in %d bytes", n, len(out))
 	}
@@ -474,9 +479,159 @@ func TestBashShowsCommonSearchDirectoryOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := newEnv(t).Call(context.Background(), "bash", string(args))
+	got := newEnv(t).text(context.Background(), "bash", string(args))
 	expected := "/library/src/]\n…/alpha:1:a matching line\n…/alpha:2:another matching line\n…/beta:1:matching line again\n[exit 0]"
 	if !strings.HasPrefix(got, "[…/ = /") || !strings.HasSuffix(got, expected) {
 		t.Fatalf("matching lines should keep their source and line number: %q", got)
+	}
+}
+
+// Whether a call failed is decided where it happens, not guessed from its text.
+func TestCallReportsFailure(t *testing.T) {
+	env := newEnv(t)
+	for _, tt := range []struct {
+		tool, args string
+		failed     bool
+	}{
+		{"bash", `{"command":"echo ERROR: 0 found"}`, false},
+		{"bash", `{"command":"echo '[exit 0]'; exit 4"}`, true},
+		{"bash", `{"command":"sleep 5","timeout_seconds":1}`, true},
+		{"bash", `{"command":"true"}`, false},
+		{"grep", `{"pattern":"("}`, true},
+		{"grep", `{"pattern":"absent"}`, false},
+		{"find", `{"pattern":"*","path":"no/such/dir"}`, true},
+		{"read", `{"path":"absent"}`, true},
+		{"nope", `{}`, true},
+	} {
+		if r := env.Call(context.Background(), tt.tool, tt.args); r.Failed != tt.failed {
+			t.Errorf("%s %s: failed = %v: %q", tt.tool, tt.args, r.Failed, r.Text)
+		}
+	}
+}
+
+// A misspelled argument must not be taken as an empty one: that would wipe the file.
+func TestMissingArgumentChangesNothing(t *testing.T) {
+	env := newEnv(t)
+	file := filepath.Join(env.Root, "a.txt")
+	os.WriteFile(file, []byte("keep this"), 0o600)
+	for _, call := range [][3]string{
+		{"write", `{"path":"a.txt","contents":"new"}`, `"content"`},
+		{"write", `{"path":"a.txt","content":null}`, `"content"`},
+		{"edit", `{"path":"a.txt","old_text":"keep "}`, `"new_text"`},
+	} {
+		r := env.Call(context.Background(), call[0], call[1])
+		if data, _ := os.ReadFile(file); !r.Failed || !strings.Contains(r.Text, call[2]) || string(data) != "keep this" {
+			t.Errorf("%s %s: %q, file is now %q", call[0], call[1], r.Text, data)
+		}
+	}
+	if out := env.text(context.Background(), "edit", `{"path":"a.txt","old_text":"keep ","new_text":""}`); out != "edited a.txt" {
+		t.Errorf("deleting text on purpose: %q", out)
+	}
+}
+
+func TestReadShowsWholeLinesAndSaysWhatIsLeft(t *testing.T) {
+	env := newEnv(t)
+	ctx := context.Background()
+	os.WriteFile(filepath.Join(env.Root, "long"), []byte(strings.Repeat("some line of text here\n", 300)), 0o600)
+	first := env.text(ctx, "read", `{"path":"long"}`)
+	m := regexp.MustCompile(`\[showing lines 1-(\d+) of 300; use offset to read more\]\n$`).FindStringSubmatch(first)
+	if m == nil || strings.Contains(first, "truncated") || len(first) > env.MaxOutput {
+		t.Fatalf("%d bytes: ...%s", len(first), first[len(first)-120:])
+	}
+	last, _ := strconv.Atoi(m[1])
+	if next := env.text(ctx, "read", fmt.Sprintf(`{"path":"long","offset":%d,"limit":1}`, last+1)); !strings.HasPrefix(next, fmt.Sprintf("%5d\tsome", last+1)) {
+		t.Errorf("reading on: %q", next)
+	}
+
+	os.WriteFile(filepath.Join(env.Root, "short"), []byte("one\n"), 0o600)
+	if out := env.text(ctx, "read", `{"path":"short"}`); out != "    1\tone\n" {
+		t.Errorf("a final newline is not another line: %q", out)
+	}
+}
+
+func TestReadRefusesWhatIsNotText(t *testing.T) {
+	env := newEnv(t)
+	os.WriteFile(filepath.Join(env.Root, "app"), []byte("\x7fELF\x00\x01"), 0o600)
+	if err := syscall.Mkfifo(filepath.Join(env.Root, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"app": "binary", "pipe": "not a regular file", ".": "not a regular file"} {
+		done := make(chan Result, 1)
+		go func() { done <- env.Call(context.Background(), "read", `{"path":"`+path+`"}`) }()
+		select {
+		case r := <-done:
+			if !r.Failed || !strings.Contains(r.Text, want) {
+				t.Errorf("%s: %q", path, r.Text)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("reading %s hangs", path)
+		}
+	}
+}
+
+func TestFindSaysWhenItStopsEarly(t *testing.T) {
+	env := newEnv(t)
+	for i := 0; i <= maxListed; i++ {
+		os.WriteFile(filepath.Join(env.Root, fmt.Sprintf("%d.x", i)), nil, 0o600)
+	}
+	if out := env.text(context.Background(), "find", `{"pattern":"*.x"}`); !strings.HasSuffix(out, "narrow the pattern or path]") {
+		t.Errorf("ends with %q", out[len(out)-60:])
+	}
+}
+
+func TestBashNamesTheSignal(t *testing.T) {
+	if got := shellOutput(t, "kill -SEGV $$"); got != "(no output)\n[killed by signal: segmentation fault]" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Without a limit, a runaway command fills the disk until its timeout.
+func TestBashStopsRunawayOutput(t *testing.T) {
+	env := newEnv(t)
+	start := time.Now()
+	r := env.Call(context.Background(), "bash", `{"command":"yes","timeout_seconds":10}`)
+	if !r.Failed || !strings.Contains(r.Text, "MB of output") || time.Since(start) > 8*time.Second {
+		t.Errorf("after %s: %q", time.Since(start), r.Text[max(len(r.Text)-100, 0):])
+	}
+}
+
+// Process group IDs are reused, so Cleanup must not remember groups that ended.
+func TestEndedBackgroundGroupsAreForgotten(t *testing.T) {
+	env := newEnv(t)
+	env.text(context.Background(), "bash", `{"command":"sleep 0.2 > /dev/null 2>&1 &"}`)
+	time.Sleep(500 * time.Millisecond)
+	env.text(context.Background(), "bash", `{"command":"true"}`)
+	if len(env.background) != 0 {
+		t.Errorf("still remembers %v", env.background)
+	}
+}
+
+// Only frames known to be library code are hidden.
+func TestProjectFramesWithAbsolutePathsStay(t *testing.T) {
+	own := "   1: app::main\n             at /home/me/app/src/main.rs:3:5\n"
+	got := tidy("stack backtrace:\n   0: std::rt\n             at /rustc/abc/library/std/src/rt.rs:1:1\n" + own)
+	if got != "stack backtrace (library frames hidden):\n"+own {
+		t.Errorf("got %q", got)
+	}
+}
+
+// A changed cargo binary or config would later run outside the sandbox.
+func TestMacSandboxProtectsTheToolchain(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS only")
+	}
+	cargo, rustup := t.TempDir(), t.TempDir()
+	t.Setenv("CARGO_HOME", cargo)
+	t.Setenv("RUSTUP_HOME", rustup)
+	os.Mkdir(filepath.Join(cargo, "bin"), 0o755)
+	// The temporary directory is writable, and these are inside it.
+	env := newEnv(t)
+	var err error
+	if env.Sandbox, err = NewSandbox(env.Root, nil); err != nil {
+		t.Fatal(err)
+	}
+	out := env.text(context.Background(), "bash", `{"command":"for f in $CARGO_HOME/bin/cargo $CARGO_HOME/config.toml $RUSTUP_HOME/x; do echo x > $f; done; echo ok > $CARGO_HOME/registry"}`)
+	if strings.Count(out, "Operation not permitted") != 3 || !strings.HasSuffix(out, "[exit 0]") {
+		t.Errorf("got:\n%s", out)
 	}
 }

@@ -299,15 +299,57 @@ func TestStrictUsageStops(t *testing.T) {
 	}
 }
 
-func TestRepeatedFailuresWarnAndRecover(t *testing.T) {
-	fail := func(id string) string { return callTools(id, "bash", `{"command":"exit 7"}`) }
-	a, m := newAgent(t, fail("a"), fail("b"), fail("c"), callTools("d", "bash", `{"command":"true"}`), say("TASK COMPLETE"))
-	s := a.Run(context.Background(), "task")
-	if s.Result != Completed || s.ToolCalls != 4 || len(m.requests) != 5 {
-		t.Fatal(s)
+func TestRepeatedFailuresAreNoted(t *testing.T) {
+	bash := func(id, command string) string { return callTools(id, "bash", `{"command":"`+command+`"}`) }
+	edit := func(id string) string { return callTools(id, "write", `{"path":"f","content":"`+id+`"}`) }
+	same := "echo same error after $RANDOM ms; exit 1"
+	tests := []struct {
+		name   string
+		script []any
+		notes  int
+	}{
+		{"edits that do not help", []any{bash("a", same), edit("b"), bash("c", same), edit("d"), bash("e", same), edit("f"), bash("g", same)}, 1},
+		{"a different error each time", []any{edit("a"), bash("b", "cat f; exit 1"), edit("c"), bash("d", "cat f; exit 1"), edit("e"), bash("f", "cat f; exit 1")}, 0},
+		{"worked in between", []any{bash("a", "test -e f"), bash("b", "test -e f"), edit("c"), bash("d", "test -e f"), bash("e", "rm f"), bash("f", "test -e f")}, 0},
 	}
-	if !strings.Contains(string(m.requests[3].Messages[len(m.requests[3].Messages)-1]), "Repeated failure") {
-		t.Fatal("missing warning")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, m := newAgent(t, append(tt.script, say("TASK COMPLETE"))...)
+			a.Run(context.Background(), "task")
+			if n := strings.Count(fmt.Sprintf("%s", m.requests[len(m.requests)-1].Messages), "in the same way"); n != tt.notes {
+				t.Errorf("%d notes, want %d", n, tt.notes)
+			}
+		})
+	}
+}
+
+// Every call needs an ID of its own: results are matched to calls by it, and
+// the API rejects a history where that is impossible.
+func TestToolCallsGetUniqueIDs(t *testing.T) {
+	call := func(id, command string) string {
+		return `{` + id + `"function":{"name":"bash","arguments":"{\"command\":\"` + command + `\"}"}}`
+	}
+	reply := func(calls ...string) string {
+		return `{"choices":[{"message":{"role":"assistant","tool_calls":[` + strings.Join(calls, ",") + `]},"finish_reason":"tool_calls"}],"usage":` + usageJSON + `}`
+	}
+	a, m := newAgent(t, reply(call(`"id":"x",`, "exit 1"), call(`"id":"x",`, "true")), reply(call("", "true")), reply(call(`"id":"x",`, "true")), say("TASK COMPLETE"))
+	a.Run(context.Background(), "task")
+	history := m.requests[len(m.requests)-1].Messages
+	checkPairs(t, history)
+	seen := map[string]bool{}
+	for _, raw := range history {
+		var msg llm.Message
+		json.Unmarshal(raw, &msg)
+		for _, c := range msg.ToolCalls {
+			if c.ID == "" || seen[c.ID] || c.Type != "function" {
+				t.Errorf("sent back a call with ID %q, type %q", c.ID, c.Type)
+			}
+			seen[c.ID] = true
+		}
+	}
+	steps := record{}.with(a.messages[headMessages:], a.failed).steps
+	if len(steps) != 5 || !strings.Contains(steps[0], "FAILED") || strings.Contains(strings.Join(steps[1:], ""), "FAILED") {
+		t.Errorf("only the first call failed, but the record says:\n%s", strings.Join(steps, "\n"))
 	}
 }
 

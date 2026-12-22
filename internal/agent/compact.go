@@ -49,7 +49,7 @@ func (a *Agent) compact() {
 	}
 	cut := recentStart(a.messages, first, a.CompactAt/4*bytesPerToken)
 
-	next := a.record.with(a.messages[first:cut])
+	next := a.record.with(a.messages[first:cut], a.failed)
 	text := next.String()
 	history := slices.Clone(a.messages[:headMessages])
 	history = append(history, llm.Message{Role: "user", Content: &text})
@@ -111,8 +111,9 @@ func messageSize(m llm.Message) int {
 	return len(data)
 }
 
-// with returns the record extended by the steps in messages.
-func (r record) with(messages []llm.Message) record {
+// with returns the record extended by the steps in messages. failed says which
+// tool calls failed, by ID.
+func (r record) with(messages []llm.Message, failed map[string]bool) record {
 	r.files, r.steps = slices.Clone(r.files), slices.Clone(r.steps)
 	results := map[string]string{}
 	for _, m := range messages {
@@ -131,7 +132,7 @@ func (r record) with(messages []llm.Message) record {
 			r.steps = append(r.steps, "You said: "+clip(*m.Content, 400))
 		}
 		for _, call := range m.ToolCalls {
-			r.addCall(call.Function, results[call.ID])
+			r.addCall(call.Function, results[call.ID], failed[call.ID])
 		}
 	}
 	total := 0
@@ -147,13 +148,13 @@ func (r record) with(messages []llm.Message) record {
 
 // addCall notes one tool call. Failures keep more of their output than
 // successes, and file contents are left out because the files can be read again.
-func (r *record) addCall(f llm.FunctionCall, result string) {
+func (r *record) addCall(f llm.FunctionCall, result string, failed bool) {
 	var args struct{ Path, Command, Query, Pattern string }
 	json.Unmarshal([]byte(f.Arguments), &args) // on bad JSON the result explains the error
 
 	outcome := "ok"
 	switch {
-	case failed(f.Name, result):
+	case failed:
 		outcome = "FAILED: " + clipStart(result, 600)
 	case f.Name == "bash":
 		outcome = clipStart(result, 200)

@@ -13,11 +13,12 @@ const sandboxExec = "/usr/bin/sandbox-exec"
 
 // Sandbox confines the commands bash runs, using the sandbox built into macOS.
 // Commands cannot read common credential locations or any extra denied path,
-// and can write only to the workspace, cargo and rustup homes and temporary
-// directories. The network stays open because cargo downloads crates.
+// and can write only to the workspace, cargo's caches and temporary directories.
+// The network stays open because cargo downloads crates.
 //
-// It is an extra layer, not a virtual machine: other files the user can read
-// stay readable. A nil *Sandbox runs commands unconfined.
+// It limits accidents. It is no boundary against hostile code: other files the
+// user can read stay readable and can be sent anywhere, and a command can ask
+// programs outside the sandbox to act for it. A nil *Sandbox runs commands unconfined.
 type Sandbox struct {
 	profile string
 }
@@ -39,11 +40,15 @@ func NewSandbox(workspace string, deny []string) (*Sandbox, error) {
 		return nil, err
 	}
 	for _, p := range []string{".ssh", ".aws", ".gnupg", ".config/gcloud", ".config/gh", ".docker",
-		".netrc", ".git-credentials", ".cargo/credentials.toml", ".cara", "Library/Keychains"} {
+		".netrc", ".git-credentials", ".cargo/credentials.toml", ".cargo/credentials", ".kube", ".azure",
+		".zsh_history", ".bash_history", ".cara", "Library/Keychains"} {
 		deny = append(deny, filepath.Join(home, p))
 	}
-	writable := []string{workspace, "/dev", "/private/tmp", os.TempDir(),
-		envOr("CARGO_HOME", filepath.Join(home, ".cargo")), envOr("RUSTUP_HOME", filepath.Join(home, ".rustup"))}
+	cargo := envOr("CARGO_HOME", filepath.Join(home, ".cargo"))
+	writable := []string{workspace, "/dev", "/private/tmp", os.TempDir(), cargo}
+	// What is changed here would later run outside the sandbox.
+	toolchain := []string{filepath.Join(cargo, "bin"), filepath.Join(cargo, "env"), filepath.Join(cargo, "config"),
+		filepath.Join(cargo, "config.toml"), envOr("RUSTUP_HOME", filepath.Join(home, ".rustup"))}
 
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n(deny file-write* (require-not (require-any")
@@ -52,7 +57,13 @@ func NewSandbox(workspace string, deny []string) (*Sandbox, error) {
 			return nil, err
 		}
 	}
-	b.WriteString(")))\n(deny file-read* file-write*")
+	b.WriteString(")))\n(deny file-write*")
+	for _, p := range toolchain {
+		if err := writeSubpath(&b, p); err != nil {
+			return nil, err
+		}
+	}
+	b.WriteString(")\n(deny file-read* file-write*")
 	for _, p := range deny {
 		real, err := realPath(p)
 		if err != nil {

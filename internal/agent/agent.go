@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -67,8 +68,8 @@ type Agent struct {
 	promptTokens int // size of the last prompt
 	newBytes     int // appended since then
 
-	lastFailure string // last failed tool call and its result
-	repeats     int    // how many times in a row it happened
+	failed map[string]bool    // whether each tool call so far failed, by ID
+	stuck  map[string]failure // calls that have failed since they last worked
 
 	record          record
 	compacted       bool // messages holds a progress record
@@ -78,6 +79,7 @@ type Agent struct {
 // Run works on task until it is done or a limit is reached.
 func (a *Agent) Run(ctx context.Context, task string) runlog.Summary {
 	start := time.Now()
+	a.failed, a.stuck = map[string]bool{}, map[string]failure{}
 	a.append(llm.Message{Role: "system", Content: &systemPrompt})
 	a.append(llm.Message{Role: "user", Content: &task})
 
@@ -154,8 +156,8 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 // check runs the Verify command with the same limits as the model's own commands.
 func (a *Agent) check(ctx context.Context) (output string, ok bool) {
 	args, _ := json.Marshal(map[string]any{"command": a.Verify, "timeout_seconds": 900}) // always encodes
-	output = a.Tools.Call(ctx, "bash", string(args))
-	ok = !failed("bash", output)
+	result := a.Tools.Call(ctx, "bash", string(args))
+	output, ok = result.Text, !result.Failed
 	a.summary.Verified = &ok
 	a.Log.Event("check", map[string]any{"command": a.Verify, "output": output, "passed": ok})
 	fmt.Fprintf(a.Progress, "  check -> %s\n", clip(lastLine(output), 80))
@@ -184,7 +186,8 @@ func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
 			if reply.Usage != nil {
 				a.promptTokens, a.newBytes = reply.Usage.PromptTokens, 0
 			}
-			return withDefaults(reply), nil
+			a.fillIn(&reply.Message)
+			return reply, nil
 		}
 		if errors.Is(err, errUncertain) || attempt > maxRetries || ctx.Err() != nil || !worthRetrying(err) {
 			return nil, err
@@ -278,15 +281,26 @@ func retryWait(err error, delay time.Duration) time.Duration {
 	return min(delay, maxWait)
 }
 
-// withDefaults fills in what a reply may leave out but a later request needs.
-func withDefaults(reply *llm.ChatResponse) *llm.ChatResponse {
-	m := &reply.Message
+// fillIn adds what a reply may leave out but a later request needs. That
+// includes an ID for every tool call that no other call has.
+func (a *Agent) fillIn(m *llm.Message) {
 	m.Role = "assistant"
 	if m.Content == nil && len(m.ToolCalls) == 0 {
 		empty := "" // null is only valid next to tool calls
 		m.Content = &empty
 	}
-	return reply
+	for i := range m.ToolCalls {
+		call := &m.ToolCalls[i]
+		if call.Type == "" {
+			call.Type = "function"
+		}
+		_, used := a.failed[call.ID]
+		for n := len(a.failed); used || call.ID == ""; n++ {
+			call.ID = fmt.Sprintf("call_%d", n)
+			_, used = a.failed[call.ID]
+		}
+		a.failed[call.ID] = false // until it has run
+	}
 }
 
 // runTools runs every requested call and appends one result for each, in order.
@@ -294,8 +308,9 @@ func withDefaults(reply *llm.ChatResponse) *llm.ChatResponse {
 func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
 	for _, call := range calls {
 		start := time.Now()
-		out := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
-		out = a.noteRepeats(call.Function, out)
+		result := a.Tools.Call(ctx, call.Function.Name, call.Function.Arguments)
+		a.failed[call.ID] = result.Failed
+		out := a.noteRepeats(call.Function, result)
 		a.append(llm.Message{Role: "tool", Content: &out, ToolCallID: call.ID})
 		a.summary.ToolCalls++
 		fmt.Fprintf(a.Progress, "  %s %s -> %s (%.1fs)\n", call.Function.Name, clip(call.Function.Arguments, 120),
@@ -303,30 +318,34 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
 	}
 }
 
-// failed reports whether result is that of an unsuccessful call. Errors start
-// with "ERROR:", and bash output ends with the exit status.
-func failed(tool, result string) bool {
-	return strings.HasPrefix(result, "ERROR:") || tool == "bash" && !strings.HasSuffix(result, "[exit 0]")
+// failure is how a tool call last failed, and how often in a row it did so.
+type failure struct {
+	text  string
+	times int
 }
 
-// noteRepeats adds a warning to result when the same call has just failed in the
-// same way for the third time, so the model does not spend the budget in a circle.
-func (a *Agent) noteRepeats(f llm.FunctionCall, result string) string {
-	failure := f.Name + "\x00" + f.Arguments + "\x00" + result
-	switch {
-	case !failed(f.Name, result):
-		a.lastFailure, a.repeats = "", 0
-		return result
-	case failure != a.lastFailure:
-		a.lastFailure, a.repeats = failure, 0
+var number = regexp.MustCompile(`\d+`)
+
+// noteRepeats adds a warning to every third failure of a call that keeps failing
+// the same way, even with other work in between, such as edits that do not fix a
+// test. Numbers may differ: times, ports and line numbers do. A different error
+// starts the count again, because that is progress.
+func (a *Agent) noteRepeats(f llm.FunctionCall, result tools.Result) string {
+	call := f.Name + "\x00" + f.Arguments
+	if !result.Failed {
+		delete(a.stuck, call)
+		return result.Text
 	}
-	a.repeats++
-	if a.repeats != 3 {
-		return result
+	last := a.stuck[call]
+	if text := number.ReplaceAllString(result.Text, "0"); text != last.text {
+		last = failure{text: text}
 	}
-	// The first line stays first and the exit status last: failed needs them.
-	first, rest, _ := strings.Cut(result, "\n")
-	return strings.TrimSuffix(first+"\n[Repeated failure: this exact call failed 3 times. Find the cause or change approach.]\n"+rest, "\n")
+	last.times++
+	a.stuck[call] = last
+	if last.times%3 != 0 {
+		return result.Text
+	}
+	return fmt.Sprintf("[This call has now failed %d times in the same way. Find the cause or change approach.]\n", last.times) + result.Text
 }
 
 // append adds a message to the end of the history. Only compact changes what is
