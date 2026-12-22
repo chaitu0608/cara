@@ -400,6 +400,39 @@ func TestFailedCheckGoesBackToTheModel(t *testing.T) {
 	}
 }
 
+// A report without the closing words asks only for those words. The harness's own
+// check still decides, and a failed one still sends the model back to work.
+func TestReportWithoutTheClosingWords(t *testing.T) {
+	a, model := newAgent(t,
+		callTools("work", "bash", `{"command":"echo 37 passed"}`),
+		say("Everything is built and tested."),
+		say("TASK COMPLETE"),
+		callTools("fix", "write", `{"path":"app.txt","content":"ready"}`),
+		say("TASK COMPLETE: fixed"),
+	)
+	a.Verify = "cat app.txt"
+	s := a.Run(context.Background(), "task")
+	if s.Result != Completed || s.Verified == nil || !*s.Verified || s.Turns != 5 || s.ToolCalls != 2 {
+		t.Fatalf("summary = %+v", s)
+	}
+	last := func(i int) string { m := model.requests[i].Messages; return string(m[len(m)-1]) }
+	for _, want := range []string{"already done and verified", "reply with TASK COMPLETE", "missing or failed", "TASK FAILED"} {
+		if !strings.Contains(last(2), want) {
+			t.Errorf("reminder does not say %q: %s", want, last(2))
+		}
+	}
+	if !strings.Contains(last(3), "its own check and it failed") {
+		t.Errorf("a failed check was not reported: %s", last(3))
+	}
+	for i := 1; i < len(model.requests); i++ {
+		for j, m := range model.requests[i-1].Messages {
+			if !bytes.Equal(m, model.requests[i].Messages[j]) {
+				t.Errorf("request %d changed message %d", i, j)
+			}
+		}
+	}
+}
+
 // An interruption stops the whole reply, not only the call it arrives in.
 func TestNothingRunsAfterAnInterruption(t *testing.T) {
 	a, _ := newAgent(t, callTools("x", "bash", `{"command":"echo > started; sleep 5"}`, "write", `{"path":"late.txt","content":"x"}`))
