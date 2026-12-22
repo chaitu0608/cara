@@ -26,17 +26,18 @@ export RESPAN_API_KEY=...   # never stored or logged by CARA
 ./cara -task tasks/loco-notes.md -workspace ~/cara-notes -budget 0.50
 ```
 
-The workspace must be new or empty, so everything in it afterwards was made by that run. It must also be outside this repository.
+The workspace must be new or empty, so everything in it afterwards was made by that run. Pass `-existing` to work on files that are already there. Either way it must be outside the directory CARA is started from, which commands cannot read.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-task` | required | File with the task |
 | `-workspace` | required | Directory the model works in |
+| `-existing` | off | Work on the files already in the workspace |
 | `-endpoint` | `gateway` | `gateway` or `passthrough` |
 | `-budget` | `5` | Most this run may spend, in US dollars; 5 is also the maximum |
 | `-max-turns` | `150` | Model replies before giving up |
 | `-max-output-tokens` | `16000` | Limit for one reply, reasoning included |
-| `-context-threshold` | `150000` | Compact the conversation at about this many tokens |
+| `-context-threshold` | `150000` | Compact the conversation at about this many tokens; at most 300000 |
 | `-command-timeout` | `20m` | Longest a shell command may run |
 | `-deny` | none | Directory that shell commands may not read; repeatable |
 | `-verify` | none | Shell command, run in the workspace, that must succeed before the task counts as complete |
@@ -67,28 +68,30 @@ One turn:
 4. Append the model's message unchanged.
 5. Run every tool call and append one result for each.
 
-The run ends when a reply starts with `TASK COMPLETE` (and the `-verify` command, if any, succeeds) or `TASK FAILED`, or at a limit, an error or an interruption. If the model stops without either phrase, it is reminded up to three times.
+The run ends when a reply starts with `TASK COMPLETE` (and the `-verify` command, if any, succeeds) or `TASK FAILED`, or at a limit, an error or an interruption. If the model stops without either phrase, it is reminded, up to three times in a row.
 
 ## Tools
 
 | Tool | Behavior |
 |---|---|
-| `read` | Numbered lines, with offset and limit |
+| `read` | Numbered lines, with offset and limit; refuses binary files |
 | `write` | Creates or overwrites a file |
 | `edit` | Replaces a string that must occur exactly once |
 | `bash` | Runs a command with a timeout, 2 minutes by default |
 | `grep`, `find`, `ls` | Search and list files |
 | `web_search` | Up to three results from Exa |
 
-- **Errors go back to the model as text**, including malformed arguments and unknown tools, so it can correct itself.
+- **Errors go back to the model as text**, including malformed or missing arguments and unknown tools, so it can correct itself. Whether a call failed is recorded separately and never guessed from that text.
 - **Output is capped at 8,000 bytes** per result. The start and the end are kept, because build errors usually come last.
 - **Output is tidied before it is cut.** Color codes, Cargo's progress lines and library frames in Rust backtraces are left out, and a long directory shared by `grep` results is shown once. Errors, failed tests, test counts and the project's own stack frames stay. `read` always shows a file as it is.
 - **A failure anywhere in a pipeline counts**, so `cargo test | tail` cannot hide one.
-- **Repeated failures are pointed out.** When the same call fails in the same way three times, the result says so.
+- **Repeated failures are pointed out.** When a call fails in the same way three times, even with edits in between, the result says so. A different error starts the count again.
 - **File tools stay in the workspace.** Symlinks are resolved before the check.
-- **`bash` runs in its own process group**, so a timeout kills its children too. Servers left running are stopped when the run ends.
-- **Commands get an allowlist of environment variables**, so the API key is not passed to them.
-- **On macOS, commands run in the system sandbox.** They cannot read common credential locations, this repository or `-deny` directories, and can write only to the workspace, the Cargo and rustup directories and temporary directories. Other readable files stay readable, and the network is open. On other systems there is no sandbox, and CARA prints a warning.
+- **`bash` runs in its own process group**, so a timeout kills its children too. A command that writes more than 100 MB is stopped. Servers left running are stopped when the run ends, including after Ctrl-C or a closed terminal.
+- **Commands get an allowlist of environment variables**, so the API key is not passed to them, and it is removed from tool output.
+- **On macOS, commands run in the system sandbox.** They cannot read common credential locations, the directory CARA was started from or `-deny` directories. They can write only to the workspace, Cargo's caches and temporary directories, so `cargo install` needs `--root` inside the workspace. On other systems there is no sandbox, and CARA prints a warning.
+
+**The sandbox limits accidents; it does not contain hostile code.** Other files you can read stay readable, the network is open, and a command that tries can signal your other processes, start programs outside the sandbox or read the API key from CARA's own process. For untrusted tasks or repositories use a virtual machine, and set a spending limit on the key.
 
 **Search backend:** Respan's documentation describes no web search for DeepSeek models, and DeepSeek's own search API needs a DeepSeek key. CARA uses Exa's public MCP endpoint, which is free and needs no key. It receives only the search query.
 
@@ -110,14 +113,16 @@ sum(hit) / (sum(hit) + sum(miss))
 Each run writes a directory under `runs/`:
 
 - `usage.jsonl`: one line per request, with the unmodified usage JSON, the Respan log ID and the estimated cost
-- `transcript.jsonl`: every message and compaction
-- `summary.json`: the final metrics
+- `transcript.jsonl`: the settings and tool definitions, every message and compaction, and the outcome and duration of every tool call and check
+- `summary.json`: the final metrics and the commit CARA was built from
+
+Only you can read these files. They contain everything the model read, so check them before sharing.
 
 ## Budget safeguards
 
 - **Reserve, then settle.** Before each request CARA sets aside its worst case: every byte of the request counted as an uncached token, plus the full output limit. Afterwards the reported usage replaces it.
-- **Unclear failures count in full.** After a 5xx or a lost connection the request may have been billed, so the whole reservation stays counted.
-- **Retries are limited and budgeted.** At most three per turn, only for rate limits, server errors, lost connections and unusable replies. Each needs its own reservation.
+- **Unclear costs count in full.** After a 5xx, a lost connection or a reply without complete token counts, the whole reservation stays counted.
+- **Retries are limited and budgeted.** At most three per turn, only for rate limits, server errors, lost connections and unusable or interrupted replies. Each needs its own reservation.
 - **$5 across all runs.** The ledger is shared, locked while in use and written to disk before each request. If it cannot be read or written, CARA stops.
 
 Costs are estimates from DeepSeek's peak list prices, not Respan's bill. Only a spending limit on the Respan key itself is a hard guarantee.
@@ -160,4 +165,6 @@ go test ./internal/agent -run Compaction -v
 
 - A stopped run cannot be resumed.
 - Compaction keeps a short form of older steps, so details can be lost.
-- The sandbox is macOS only.
+- The sandbox is macOS only, and no protection against hostile code.
+- If CARA itself is killed with `SIGKILL`, servers the model started keep running.
+- `edit` and `write` are not atomic: a crash in the middle of one can leave a partial file.

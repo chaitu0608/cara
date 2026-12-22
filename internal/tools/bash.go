@@ -18,7 +18,7 @@ import (
 var bashSpec = spec{
 	name:        "bash",
 	description: "Run a bash command in the workspace. stdin is closed (no prompts). Output (stdout+stderr) is truncated to its start and end. Start servers in the background with output redirected to a file.",
-	params:      `{"type":"object","properties":{"command":{"type":"string","description":"The command to run"},"timeout_seconds":{"type":"integer","description":"Kill the command after this many seconds (default 120, max 1200). cargo builds need 900."}},"required":["command"]}`,
+	params:      `{"type":"object","properties":{"command":{"type":"string","description":"The command to run"},"timeout_seconds":{"type":"integer","description":"Kill the command after this many seconds (default 120, max 1200). Slow builds need 900."}},"required":["command"]}`,
 	run:         runBash,
 }
 
