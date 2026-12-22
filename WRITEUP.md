@@ -2,67 +2,58 @@
 
 ## Results
 
-One cold run of `tasks/loco-notes.md`, from an empty workspace.
+Each run built the whole application from an empty workspace, with no edits by hand.
 
-| Metric | Value |
-|---|---|
-| Cache hit rate | **97.40%** (3,248,896 hit / 86,795 miss) |
-| `cargo test` | 36 passed, 0 failed, in two separate runs |
-| Server and curl checks | Passed: create 201, list, get and update 200, delete 204, missing or deleted note 404 |
-| Browser frontend | Page, script and stylesheet served with 200. The run checked the code and its API calls, but did not click through it in a browser |
-| Estimated cost (peak list prices) | $0.0851 |
-| Cost in Respan's logs | Not compared; every request's log ID is in `usage.jsonl` |
-| Turns | 50, with 82 tool calls and no failed or retried requests |
-| Input / output tokens | 3,335,691 / 32,935 |
-| Wall-clock time | 419 seconds |
-| Compactions | 0 |
+| Metric | Run 4 (reference) | Run 5 (current code) |
+|---|---|---|
+| Cache hit rate | **98.66%** | **96.68%** |
+| Tokens hit / missed | 4,282,368 / 58,011 | 4,314,368 / 148,376 |
+| Input / output tokens | 4,340,379 / 36,761 | 4,462,744 / 42,091 |
+| Turns / tool calls | 78 / 100 | 59 / 133 |
+| Wall-clock time | 467 s | 383 s |
+| Estimated cost (peak list prices) | $0.087 | $0.121 |
+| Compactions | 0 | 1 |
+| `cargo test`, server and curl checks | Passed (37 tests) | Passed (37 tests) |
+| Source commit | `a815f27` | `bfdecbb` |
 
-**Generated app:** [`notes_api/`](notes_api), exactly as the run left it, without build output.
+Run 4 is the reference because it has the highest rate of the runs whose app has no known defect, and the fewest uncached tokens. [`notes_api/`](notes_api) is its app. Afterwards I tested copies of both apps with curl and in a browser: create, edit, delete, reload and error messages work.
 
-**Logs:** [`runs/20261222-225707/`](runs/20261222-225707).
+**Endpoint and cache numbers:** `https://gateway.respan.ai/v1`, model `deepseek/deepseek-flash`. The rate is total `prompt_cache_hit_tokens` over total hits and misses, taken from the usage in every response. Raw logs are in [`runs/`](runs). I have not compared the estimated cost with Respan's bill.
 
-**Endpoint:** the Respan gateway, `https://gateway.respan.ai/v1`, with model `deepseek/deepseek-flash`. The cache numbers are `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` from each response, summed over the run. All 50 replies included them.
+**Cold start:** run 4's first request had 0 cached tokens. Run 5's had 384, probably left from run 4. Counting them as misses gives 96.67%.
 
-**Web search:** Exa's public endpoint, which is free and needs no key. The model did not use it in this run; it read the framework's documentation and source on disk instead.
-
-**How cold the run was:** the first request reported 0 cached tokens and 2,341 misses, so the run did not start from a warm cache.
+**Web search:** Exa's public endpoint, free and without a key. It works, but the model never chose to use it in a measured run.
 
 ## What raised the hit rate
 
-- **A fixed prefix.** The system prompt and tool definitions never change, and nothing volatile is put in them.
-- **Append-only history.** Every request repeats the previous one and adds to the end. Assistant messages go back as received, with their reasoning.
-- **Bounded tool output.** New tokens are misses once, so each result is capped at 8,000 bytes.
+- **A fixed prefix.** The system prompt and tool definitions never change and hold nothing volatile.
+- **Append-only history.** Each request repeats the last one and adds to the end, so the model's own replies were cached by the next turn.
+- **Less tool output.** New tool results are the main source of misses, so they are capped and build noise is removed. They came to about 81,800 tokens in the submitted run and 47,700 in run 4, but over 110,000 in run 5, where the model read much more.
 
-The number of turns also matters. New content is a miss once and can be a hit on every later turn, so a short run has a lower ceiling than a long one. I did not add turns or padding to raise the score.
-
-Observed:
-
-- The hit rate was 93.84% over turns 1-25 and 98.85% over turns 26-50.
-- Tool results caused about 81,800 of the 86,795 misses. The first request caused 2,341, and the rest is rounding, because hits came in blocks of 128 tokens.
-- The model's own replies were cached by the next turn, so writing code cost almost no misses.
-- The largest misses were 6,462 tokens of framework documentation (turn 8), 4,732 of generated project code and framework search results (turn 11), and 4,376 mostly from the server's startup log (turn 45).
+**Part of the rate is run length.** Old content is a hit again on every turn, so a longer run scores higher. At turn 49 all five runs were between 96.9% and 97.6%. Run 4 was best there too, but most of its lead over the submitted 97.40% comes from its 78 turns. I added no turns or padding.
 
 ## Context compaction
 
-At about 150,000 tokens, older steps are replaced by a short record of files, commands and errors, built by fixed rules without a model call. The tools, system prompt, task and recent steps stay unchanged.
+At about 150,000 tokens, fixed rules replace older steps with a short record of files, commands and errors. The tools, system prompt, task and recent steps stay unchanged.
 
-This lowers the hit rate for one request, because only the tools, system prompt and task can still be reused. Later requests are smaller and build up hits again. A high threshold keeps this rare.
+Run 5 is the only run that reached the threshold:
 
-In this run it was not triggered: the largest prompt was 115,659 tokens. Replaying the usage log with a threshold of 100,000 suggests one compaction would have lowered the overall rate to about 95.6%. That is an estimate, not a measurement. Compaction itself is tested with a low threshold and mock replies.
+- The conversation shrank from about 152,000 to 33,000 tokens.
+- The next request could reuse only the start: 2,560 hits and 30,414 misses. The request after it was 99% cached again.
+- It happened at turn 54 of 59, too late to pay off. Without it I estimate a rate near 97.7% and about half a cent less cost.
+- The model carried on correctly and finished the task.
+
+Compaction protects the context limit. It lowers the hit rate, and only a long remaining run earns that back, so the threshold is high.
 
 ## What failed
 
-- **Search:** DuckDuckGo's HTML page, used by my earlier prototype, answered with a bot check, so I replaced it.
-- **Cache accounting:** the prototype counted missing cache fields as zero hits. CARA reports them as missing.
-- **Failed build:** the first `cargo test` did not compile because of a missing import (`ActiveValue`). The model read the error, fixed it with one edit, and the next run passed.
-- **Hidden exit status:** that failed build was reported as `exit 0`, because the model piped it into `tail` and the shell returns the status of the last command. The model noticed the error text, but the harness should not rely on that.
-- **Truncated output:** 14 results reached the 8,000-byte cap, and the model later printed some of those files again.
+- **Exploration varies a lot.** Runs 4 and 5 made their first edit at turns 39 and 42. Run 5 read more framework source, which filled the context and caused its lower rate. The prompt asks for narrow exploration, but that did not prevent it.
+- **Too much compression hid evidence.** Quiet Cargo output showed dots instead of test names. In run 3 the model saw 28 tests pass, but its new Notes tests were not among them. It found this 10 turns later and fixed it. Every `cargo test` now shows them.
+- **A reminder caused rework.** In run 4 the model reported its results without the words `TASK COMPLETE`, was told to continue and checked everything again. The reminder now asks only for those words.
+- **Hidden exit status.** `cargo test | tail` reported success for a failed build in the submitted run. Failures in a pipeline now count.
 
 ## What I would do next
 
-- Check the generated app automatically before accepting `TASK COMPLETE`.
-- Report a failure anywhere in a shell pipeline, not only in its last command.
-- Remove Cargo progress lines and terminal color codes from command output.
-- Resume a stopped run from its transcript.
-- Compare estimated cost with Respan's logs automatically, using the saved log IDs.
-- Repeat the run at several compaction thresholds to measure the trade-off.
+- Measure several runs per version. One run each cannot separate a change from the model's variation.
+- Try compaction thresholds, and avoid compacting when a run is nearly done.
+- Compare estimated costs with Respan's logs, using the saved log IDs.

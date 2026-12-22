@@ -4,7 +4,14 @@ CARA is a small coding-agent harness in Go. It gives a task to DeepSeek Flash th
 
 The included task, [`tasks/loco-notes.md`](tasks/loco-notes.md), asks the model to build, test and run a Notes REST API with a browser frontend in Rust, using [Loco](https://loco.rs). The design goal is a high prompt cache hit rate over a cold run.
 
-The submitted run completed the task with a **97.40%** cache hit rate over 50 turns, at an estimated cost of $0.085. The app it built is in [`notes_api/`](notes_api), and full results are in [WRITEUP.md](WRITEUP.md). That run used commit `e4c957d`; the code here has changed since.
+This branch continues the version submitted on `main`. Two of its measured runs matter most. Both completed the task and passed the independent check:
+
+| | Commit | Cache hit rate | Turns | Estimated cost |
+|---|---|---|---|---|
+| Run 4, whose app and logs are the reference here | `a815f27` | **98.66%** | 78 | $0.087 |
+| Run 5, the current code | `bfdecbb` | **96.68%** | 59 | $0.121 |
+
+The app built by run 4 is in [`notes_api/`](notes_api), unedited. [WRITEUP.md](WRITEUP.md) explains the results, including why the newer run scored lower. [POST_SUBMISSION.md](POST_SUBMISSION.md) compares all five runs and lists what changed since the submission.
 
 ## Build and test
 
@@ -19,11 +26,19 @@ The tests use local mock servers. They need no API key and cost nothing.
 
 ## Run
 
-The Notes task also needs Rust, the `loco` CLI and `sea-orm-cli`. The submitted run used Loco 1.4.0.
+The Notes task also needs Rust and two command-line tools. These are the versions the measured runs used, with Rust 1.100.1:
+
+```bash
+cargo install loco --version 1.4.0
+cargo install sea-orm-cli --version 2.0.4
+```
+
+Then:
 
 ```bash
 export RESPAN_API_KEY=...   # never stored or logged by CARA
-./cara -task tasks/loco-notes.md -workspace ~/cara-notes -budget 0.50
+./cara -task tasks/loco-notes.md -workspace ~/cara-notes -budget 0.50 \
+  -strict-usage -verify 'cd notes_api && cargo test'
 ```
 
 The workspace must be new or empty, so everything in it afterwards was made by that run. It must also be outside the directory CARA is started from, which commands cannot read.
@@ -44,9 +59,17 @@ The workspace must be new or empty, so everything in it afterwards was made by t
 | `-runs` | `runs` | Where run logs go |
 | `-ledger` | `~/.cara/respan-spend.jsonl` | Spending record shared by all runs |
 
+To repeat a measured run, build the commit listed for it. Model replies vary, so turns and hit rate will too. The measured runs used a longer `-verify` command that ran the tests on a temporary copy of the app, and `-deny` for the folders of earlier runs.
+
 Exit status: `0` the model reported the task complete, `1` the run ended without completing it, `2` the run never started.
 
 Without `-verify`, `0` only means the model said it was done. With it, CARA runs the command itself. If it fails, the model gets the output and can fix the problem; after three failed checks the run ends as failed.
+
+To start the included app, then open http://localhost:5150:
+
+```bash
+cd notes_api && cargo loco start
+```
 
 ## Architecture
 
@@ -82,7 +105,7 @@ The run ends when a reply starts with `TASK COMPLETE` (and the `-verify` command
 
 - **Errors go back to the model as text**, including malformed or missing arguments and unknown tools, so it can correct itself. Whether a call failed is recorded separately and never guessed from that text.
 - **Output is capped at 8,000 bytes** per result. The start and the end are kept, because build errors usually come last.
-- **Output is tidied before it is cut.** Color codes, Cargo's progress lines and library frames in Rust backtraces are left out, and a long directory shared by `grep` results is shown once. Errors, failed tests, test counts and the project's own stack frames stay. `read` always shows a file as it is.
+- **Output is tidied before it is cut.** Color codes, Cargo's lines about each crate and library frames in Rust backtraces are left out, and a long directory shared by `grep` results is shown once. Errors, warnings, the name and result of every test, test counts and the project's own stack frames stay. `read` always shows a file as it is.
 - **A failure anywhere in a pipeline counts**, so `cargo test | tail` cannot hide one.
 - **Repeated failures are pointed out.** When a call fails in the same way three times, even with edits in between, the result says so. A different error starts the count again.
 - **File tools stay in the workspace.** Symlinks are resolved before the check.
@@ -152,7 +175,7 @@ after:  system, task, progress record, recent steps...
 - **No model call.** Fixed rules build the record, so it costs nothing and the same history gives the same record.
 - **Tool calls stay with their results**, because the API rejects one without the other.
 
-Rewriting old messages costs cache hits: the next request can reuse only the tools, system prompt and task. CARA therefore compacts rarely, removes a lot at once, and skips it when it would save less than a quarter. Each compaction is logged with its size before and after, and the next request is marked `after_compaction` so the effect can be measured.
+Rewriting old messages costs cache hits: the next request can reuse only the tools, system prompt and task. CARA therefore compacts rarely, removes a lot at once, and skips it when it would save less than a quarter. Run 5 compacted once: about 152,000 tokens became 33,000, and 30,414 of those were misses. Each compaction is logged with its size before and after, and the next request is marked `after_compaction` so the effect can be measured.
 
 To see it on mock data:
 
@@ -163,6 +186,7 @@ go test ./internal/agent -run Compaction -v
 ## Known limits
 
 - A stopped run cannot be resumed.
+- Cargo is quiet except in commands that contain `cargo test`. Tests started another way, such as from a script, print dots instead of names.
 - Compaction keeps a short form of older steps, so details can be lost.
 - The sandbox is macOS only, and no protection against hostile code.
 - If CARA itself is killed with `SIGKILL`, servers the model started keep running.
