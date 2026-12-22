@@ -138,10 +138,13 @@ func TestCargoReportsResultsWithoutProgress(t *testing.T) {
 		want                []string
 	}{
 		{"compile error", `\"three\"`, "cargo test", []string{"error[E0308]: mismatched types", "src/lib.rs:1:", "expected `i32`", "could not compile `demo`", "[exit 101]"}},
-		{"failing test", "a - b", "cargo test", []string{"adds", "tests/sum.rs:2:", "left: -1", "right: 3", "1 passed; 1 failed", "[exit 101]"}},
+		{"failing test", "a - b", "cargo test", []string{"test adds ... FAILED", "test adds_zero ... ok", "tests/sum.rs:2:", "left: -1", "right: 3", "1 passed; 1 failed", "[exit 101]"}},
 		{"warning", "let unused = 1; a + b", "cargo build", []string{"warning: unused variable: `unused`", "src/lib.rs:1:", "[exit 0]"}},
-		{"passing tests", "a + b", "cargo test", []string{"test result: ok. 2 passed; 0 failed", "[exit 0]"}},
-		{"details on request", "a + b", "cargo test -v", []string{"Running", "test adds ... ok"}},
+		{"quiet build", "a + b + 0", "cargo build", []string{"(no output)\n[exit 0]"}},
+		// Without names, tests that were never compiled in go unnoticed.
+		{"passing tests", "a + b", "cargo test", []string{"tests/sum.rs", "test adds ... ok", "test adds_zero ... ok", "test result: ok. 2 passed; 0 failed", "[exit 0]"}},
+		{"filtered tests", "b + a", "cargo test 2>&1 | tail -20", []string{"test adds ... ok", "2 passed; 0 failed", "[exit 0]"}},
+		{"filtered failure", "b - a", "cargo test 2>&1 | tail -40", []string{"test adds ... FAILED", "[exit 101]"}},
 	} {
 		env.text(ctx, "write", `{"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { `+tt.body+` }\n"}`)
 		out := env.text(ctx, "bash", `{"command":"`+tt.command+`"}`)
@@ -150,9 +153,17 @@ func TestCargoReportsResultsWithoutProgress(t *testing.T) {
 				t.Errorf("%s: no %q in:\n%s", tt.name, want, out)
 			}
 		}
-		if !strings.Contains(tt.command, "-v") && (strings.Contains(out, "Compiling") || strings.Contains(out, "Finished")) {
+		if strings.Contains(out, "Compiling") {
 			t.Errorf("%s: progress in:\n%s", tt.name, out)
 		}
+	}
+}
+
+func TestOnlyCargoCrateLinesAreHidden(t *testing.T) {
+	keep := "warning: unused import\n    Blocking waiting for file lock\n    Finished `test` profile\nrunning 1 test\ntest compiling::checking ... ok\nCompiling the report v2 failed\n   Compiling templates\n"
+	crates := "   Compiling serde v1.0.219\n    Checking app v0.1.0 (/w/app)\n  Downloaded libc v0.2.1\n"
+	if got := tidy(crates + keep); got != keep {
+		t.Errorf("got:\n%s", got)
 	}
 }
 

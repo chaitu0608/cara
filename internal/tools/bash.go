@@ -78,6 +78,11 @@ func (e *Env) exec(ctx context.Context, timeout time.Duration, name string, args
 	cmd := e.Sandbox.command(name, args...)
 	cmd.Dir = e.Root
 	cmd.Env = commandEnv()
+	// A quiet Cargo leaves the output to warnings and errors, but it would also
+	// reduce each test to a dot, and the names show which tests really ran.
+	if !strings.Contains(strings.Join(args, " "), "cargo test") {
+		cmd.Env = append(cmd.Env, "CARGO_TERM_QUIET=true")
+	}
 	cmd.Stdout = outFile
 	cmd.Stderr = outFile
 	// A process group of its own, so the command and its children can be
@@ -95,12 +100,16 @@ func (e *Env) exec(ctx context.Context, timeout time.Duration, name string, args
 // tidy removes what costs tokens but tells the model nothing. It runs before
 // output is cut to size, so that the space goes to content.
 func tidy(s string) string {
-	return backtrace.ReplaceAllStringFunc(colorCode.ReplaceAllString(s, ""), hideLibraryFrames)
+	s = crateLine.ReplaceAllString(colorCode.ReplaceAllString(s, ""), "")
+	return backtrace.ReplaceAllStringFunc(s, hideLibraryFrames)
 }
 
 // colorCode matches terminal styling, which some programs print even when
 // NO_COLOR is set.
 var colorCode = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// crateLine matches Cargo's note that it fetches or builds one crate.
+var crateLine = regexp.MustCompile(`(?m)^ +(?:Compiling|Checking|Downloading|Downloaded) \S+ v\d.*\n`)
 
 // A Rust backtrace is a header followed directly by frames: a numbered symbol,
 // then usually the place it is at.
@@ -264,8 +273,7 @@ var allowedEnv = map[string]bool{
 }
 
 // commandEnv is the environment of every command the model runs: the allowed
-// variables, plus settings that turn off prompts, colors and Cargo's progress
-// lines. Quiet Cargo still prints warnings, errors, failed tests and test counts.
+// variables, plus settings that turn off prompts and colors.
 func commandEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -274,5 +282,5 @@ func commandEnv() []string {
 			env = append(env, kv)
 		}
 	}
-	return append(env, "CI=1", "TERM=dumb", "NO_COLOR=1", "CARGO_TERM_COLOR=never", "CARGO_TERM_QUIET=true")
+	return append(env, "CI=1", "TERM=dumb", "NO_COLOR=1", "CARGO_TERM_COLOR=never")
 }
