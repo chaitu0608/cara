@@ -32,13 +32,29 @@ type mockModel struct {
 	t        *testing.T
 	script   []any
 	requests []request
+
+	// measure makes replies report usage worked out from the request, with the
+	// part shared with the previous request as cache hits, like a real cache.
+	measure  bool
+	lastBody []byte
 }
 
 func (m *mockModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
 	var req request
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		m.t.Error(err)
 	}
+	usage := usageJSON
+	if m.measure {
+		shared := 0
+		for shared < min(len(body), len(m.lastBody)) && body[shared] == m.lastBody[shared] {
+			shared++
+		}
+		usage = fmt.Sprintf(`{"prompt_tokens":%d,"completion_tokens":50,"prompt_cache_hit_tokens":%d,"prompt_cache_miss_tokens":%d}`,
+			len(body)/4, shared/4, len(body)/4-shared/4)
+	}
+	m.lastBody = body
 	m.requests = append(m.requests, req)
 	if len(m.requests) > len(m.script) {
 		m.t.Errorf("unexpected request %d", len(m.requests))
@@ -50,7 +66,7 @@ func (m *mockModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case int:
 		w.WriteHeader(next)
 	case string:
-		io.WriteString(w, next)
+		io.WriteString(w, strings.Replace(next, usageJSON, usage, 1))
 	}
 }
 
@@ -97,7 +113,7 @@ func newAgent(t *testing.T, script ...any) (*Agent, *mockModel) {
 		t.Fatal(err)
 	}
 	return &Agent{Client: client, Tools: env, Ledger: ledger, Log: log, Progress: io.Discard,
-		MaxTurns: 20, MaxOutputTokens: 1000, RetryDelay: time.Millisecond}, model
+		MaxTurns: 20, MaxOutputTokens: 1000, CompactAt: 1_000_000, RetryDelay: time.Millisecond}, model
 }
 
 // checkPairs fails if a tool call has no result right after it, or a result has

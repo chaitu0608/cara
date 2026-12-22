@@ -31,7 +31,7 @@ const (
 
 type options struct {
 	task, workspace, endpoint, runs, ledger string
-	maxTurns, maxOutput                     int
+	maxTurns, maxOutput, contextThreshold   int
 	budget                                  float64
 	commandTimeout                          time.Duration
 	deny                                    []string
@@ -71,6 +71,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&o.endpoint, "endpoint", "gateway", "Respan endpoint: gateway or passthrough")
 	fs.IntVar(&o.maxTurns, "max-turns", 150, "model replies before giving up")
 	fs.IntVar(&o.maxOutput, "max-output-tokens", 16000, "output limit of one reply, reasoning included")
+	fs.IntVar(&o.contextThreshold, "context-threshold", 150000, "compact the conversation at about this many tokens")
 	fs.Float64Var(&o.budget, "budget", budget.TotalLimitUSD, "most this run may spend, in US dollars")
 	fs.DurationVar(&o.commandTimeout, "command-timeout", 20*time.Minute, "longest a bash command may run")
 	fs.StringVar(&o.runs, "runs", "runs", "directory for run logs")
@@ -87,8 +88,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	case o.task == "" || o.workspace == "":
 		return o, errors.New("-task and -workspace are required")
-	case o.maxTurns <= 0 || o.maxOutput <= 0 || o.commandTimeout <= 0:
-		return o, errors.New("-max-turns, -max-output-tokens and -command-timeout must be positive")
+	case o.maxTurns <= 0 || o.maxOutput <= 0 || o.contextThreshold <= 0 || o.commandTimeout <= 0:
+		return o, errors.New("-max-turns, -max-output-tokens, -context-threshold and -command-timeout must be positive")
 	}
 	if _, ok := llm.Endpoints[o.endpoint]; !ok {
 		return o, fmt.Errorf("unknown endpoint %q", o.endpoint)
@@ -134,7 +135,7 @@ func start(ctx context.Context, o options, stderr io.Writer) (*runlog.Summary, e
 
 	a := agent.Agent{
 		Client: client, Tools: env, Ledger: ledger, Log: log, Progress: stderr,
-		MaxTurns: o.maxTurns, MaxOutputTokens: o.maxOutput, RetryDelay: 5 * time.Second,
+		MaxTurns: o.maxTurns, MaxOutputTokens: o.maxOutput, CompactAt: o.contextThreshold, RetryDelay: 5 * time.Second,
 	}
 	summary := a.Run(ctx, string(task))
 	summary.Endpoint, summary.Model = endpoint.BaseURL, endpoint.Model

@@ -3,9 +3,9 @@
 //
 // The loop is built around DeepSeek's prompt cache, which discounts the part of
 // a request that starts exactly like an earlier one. The system prompt and tools
-// are constants, history is only ever appended to, assistant messages go back as
-// they came, and nothing that changes (time, cost, turn number) is put in a
-// message. Each request then pays full price only for what is new.
+// are constants, history is only ever appended to (except when compact shortens
+// it), assistant messages go back as they came, and nothing that changes (time,
+// cost, turn number) is put in a message. Each request then pays full price only for what is new.
 package agent
 
 import (
@@ -52,10 +52,18 @@ type Agent struct {
 	Progress        io.Writer
 	MaxTurns        int
 	MaxOutputTokens int           // per reply, reasoning included
+	CompactAt       int           // compact the conversation at this many tokens
 	RetryDelay      time.Duration // doubles with every retry
 
 	messages []llm.Message
 	summary  runlog.Summary
+
+	promptTokens int // size of the last prompt
+	newBytes     int // appended since then
+
+	record          record
+	compacted       bool // messages holds a progress record
+	afterCompaction bool // the next request is the first since a compaction
 }
 
 // Run works on task until it is done or a limit is reached.
@@ -86,6 +94,7 @@ func (a *Agent) loop(ctx context.Context) (result, reason string) {
 		if err := a.Log.Err(); err != nil {
 			return Stopped, err.Error()
 		}
+		a.compact()
 		reply, err := a.ask(ctx)
 		if err != nil {
 			return Stopped, err.Error()
@@ -132,6 +141,10 @@ func (a *Agent) ask(ctx context.Context) (*llm.ChatResponse, error) {
 		reply, err := a.attempt(ctx, body, attempt)
 		if err == nil {
 			a.summary.Turns++
+			a.afterCompaction = false
+			if reply.Usage != nil {
+				a.promptTokens, a.newBytes = reply.Usage.PromptTokens, 0
+			}
 			return withDefaults(reply), nil
 		}
 		if attempt > maxRetries || ctx.Err() != nil || !worthRetrying(err) {
@@ -160,6 +173,7 @@ func (a *Agent) attempt(ctx context.Context, body []byte, number int) (*llm.Chat
 		Turn: a.summary.Turns + 1, Attempt: number, RequestBytes: len(body),
 		DurationMS:       time.Since(start).Milliseconds(),
 		EstimatedCostUSD: reserved.USD, CostBasis: runlog.BasisWorstCase,
+		AfterCompaction: a.afterCompaction,
 	}
 	a.summary.Requests++
 	if reply != nil {
@@ -229,9 +243,11 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall) {
 	}
 }
 
-// append is the only way a message enters the history.
+// append adds a message to the end of the history. Only compact changes what is
+// already there.
 func (a *Agent) append(m llm.Message) {
 	a.messages = append(a.messages, m)
+	a.newBytes += messageSize(m)
 	a.Log.Event("message", m)
 }
 
