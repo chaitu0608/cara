@@ -1,0 +1,159 @@
+# CARA: Cache-Aware Runtime for Agents
+
+CARA is a small coding-agent harness in Go. It gives a task to DeepSeek Flash through the Respan gateway, runs the tools the model asks for, and repeats until the task is done or a limit is reached. It uses only the Go standard library.
+
+The included task, [`tasks/loco-notes.md`](tasks/loco-notes.md), asks the model to build, test and run a Notes REST API with a browser frontend in Rust, using [Loco](https://loco.rs). The design goal is a high prompt cache hit rate over a cold run.
+
+The submitted run completed the task with a **97.40%** cache hit rate over 50 turns, at an estimated cost of $0.085. The app it built is in [`notes_api/`](notes_api), and full results are in [WRITEUP.md](WRITEUP.md).
+
+## Build and test
+
+Requires the Go version in [`go.mod`](go.mod) and macOS or Linux.
+
+```bash
+go build -o cara ./cmd/cara
+go test ./...
+```
+
+The tests use local mock servers. They need no API key and cost nothing.
+
+## Run
+
+The Notes task also needs Rust, the `loco` CLI and `sea-orm-cli`. The submitted run used Loco 1.4.0.
+
+```bash
+export RESPAN_API_KEY=...   # never stored or logged by CARA
+./cara -task tasks/loco-notes.md -workspace ~/cara-notes -budget 0.50
+```
+
+The workspace must be new or empty, so everything in it afterwards was made by that run. It must also be outside this repository.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-task` | required | File with the task |
+| `-workspace` | required | Directory the model works in |
+| `-endpoint` | `gateway` | `gateway` or `passthrough` |
+| `-budget` | `5` | Most this run may spend, in US dollars; 5 is also the maximum |
+| `-max-turns` | `150` | Model replies before giving up |
+| `-max-output-tokens` | `16000` | Limit for one reply, reasoning included |
+| `-context-threshold` | `150000` | Compact the conversation at about this many tokens |
+| `-command-timeout` | `20m` | Longest a shell command may run |
+| `-deny` | none | Directory that shell commands may not read; repeatable |
+| `-runs` | `runs` | Where run logs go |
+| `-ledger` | `~/.cara/respan-spend.jsonl` | Spending record shared by all runs |
+
+Exit status: `0` the model reported the task complete, `1` the run ended without completing it, `2` the run never started.
+
+`0` means the model said it was done. CARA does not check the result independently.
+
+## Architecture
+
+```
+cmd/cara          flags, setup, exit status
+internal/agent    the loop, system prompt and context compaction
+internal/llm      Respan client and message types
+internal/tools    the tools and the command sandbox
+internal/budget   spending limits
+internal/runlog   logs and final metrics
+```
+
+One turn:
+
+1. Compact the conversation if it is over the threshold.
+2. Encode the request and reserve the most it could cost. Stop if that could break the budget.
+3. Send it, log the reported usage and replace the reservation with the cost worked out from it.
+4. Append the model's message unchanged.
+5. Run every tool call and append one result for each.
+
+The run ends when a reply starts with `TASK COMPLETE` or `TASK FAILED`, or at a limit, an error or an interruption. If the model stops without either phrase, it is reminded up to three times.
+
+## Tools
+
+| Tool | Behavior |
+|---|---|
+| `read` | Numbered lines, with offset and limit |
+| `write` | Creates or overwrites a file |
+| `edit` | Replaces a string that must occur exactly once |
+| `bash` | Runs a command with a timeout, 2 minutes by default |
+| `grep`, `find`, `ls` | Search and list files |
+| `web_search` | Up to three results from Exa |
+
+- **Errors go back to the model as text**, including malformed arguments and unknown tools, so it can correct itself.
+- **Output is capped at 8,000 bytes** per result. The start and the end are kept, because build errors usually come last.
+- **File tools stay in the workspace.** Symlinks are resolved before the check.
+- **`bash` runs in its own process group**, so a timeout kills its children too. Servers left running are stopped when the run ends.
+- **Commands get an allowlist of environment variables**, so the API key is not passed to them.
+- **On macOS, commands run in the system sandbox.** They cannot read common credential locations, this repository or `-deny` directories, and can write only to the workspace, the Cargo and rustup directories and temporary directories. Other readable files stay readable, and the network is open. On other systems there is no sandbox, and CARA prints a warning.
+
+**Search backend:** Respan's documentation describes no web search for DeepSeek models, and DeepSeek's own search API needs a DeepSeek key. CARA uses Exa's public MCP endpoint, which is free and needs no key. It receives only the search query.
+
+## Respan integration
+
+| `-endpoint` | Base URL | Model |
+|---|---|---|
+| `gateway` | `https://gateway.respan.ai/v1` | `deepseek/deepseek-flash` |
+| `passthrough` | `https://api.respan.ai/api/deepseek/v1` | `deepseek-flash` |
+
+These are the only addresses the key can be sent to, and redirects are refused.
+
+Cache numbers come from `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` in each response. A missing field is recorded as missing, never as zero. The hit rate is computed from totals over the whole run:
+
+```
+sum(hit) / (sum(hit) + sum(miss))
+```
+
+Each run writes a directory under `runs/`:
+
+- `usage.jsonl`: one line per request, with the unmodified usage JSON, the Respan log ID and the estimated cost
+- `transcript.jsonl`: every message and compaction
+- `summary.json`: the final metrics
+
+## Budget safeguards
+
+- **Reserve, then settle.** Before each request CARA sets aside its worst case: every byte of the request counted as an uncached token, plus the full output limit. Afterwards the reported usage replaces it.
+- **Unclear failures count in full.** After a 5xx or a lost connection the request may have been billed, so the whole reservation stays counted.
+- **Retries are limited and budgeted.** At most three per turn, only for rate limits, server errors, lost connections and unusable replies. Each needs its own reservation.
+- **$5 across all runs.** The ledger is shared, locked while in use and written to disk before each request. If it cannot be read or written, CARA stops.
+
+Costs are estimates from DeepSeek's peak list prices, not Respan's bill. Only a spending limit on the Respan key itself is a hard guarantee.
+
+## Cache optimization
+
+DeepSeek gives a discount on the part of a request that repeats an earlier one from the start. CARA keeps that part as long as possible:
+
+- The system prompt and tool definitions are constants in a fixed order.
+- History is only appended to between compactions.
+- Assistant messages go back as received, including `reasoning_content` and tool call IDs.
+- Time, cost and turn numbers never appear in a message.
+- Tool results are capped, because each new token is a miss the first time it is sent.
+
+A test checks byte for byte that each request repeats all earlier messages and tool definitions.
+
+## Context compaction
+
+When the conversation passes the threshold, older steps are replaced by one progress record:
+
+```
+before: system, task, old steps..., recent steps...
+after:  system, task, progress record, recent steps...
+```
+
+- **Kept unchanged:** the tools, system prompt, task and most recent steps, up to about a quarter of the threshold.
+- **Recorded:** files written, commands with their outcome, errors and what the model said. File contents are left out because they can be read again.
+- **No model call.** Fixed rules build the record, so it costs nothing and the same history gives the same record.
+- **Tool calls stay with their results**, because the API rejects one without the other.
+
+Rewriting old messages costs cache hits: the next request can reuse only the tools, system prompt and task. CARA therefore compacts rarely, removes a lot at once, and skips it when it would save less than a quarter. Each compaction is logged with its size before and after, and the next request is marked `after_compaction` so the effect can be measured.
+
+To see it on mock data:
+
+```bash
+go test ./internal/agent -run Compaction -v
+```
+
+## Known limits
+
+- A stopped run cannot be resumed.
+- Compaction keeps a short form of older steps, so details can be lost.
+- The sandbox is macOS only.
+- The exit status shown for a shell pipeline is that of its last command, so `cargo test | tail` can show `exit 0` after a failure. The error text is still in the output.
