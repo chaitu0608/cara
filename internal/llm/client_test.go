@@ -362,3 +362,17 @@ func TestContextCancellation(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
+
+// A token count that is missing is unknown, not zero: the reply cost something.
+func TestIncompleteUsageIsNotUsage(t *testing.T) {
+	for _, usage := range []string{`{"prompt_tokens":1000}`, `{"completion_tokens":5}`, `{"prompt_tokens":1000,"completion_tokens":null}`} {
+		client := newTestClient(t, reply(`{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":`+usage+`}`))
+		resp, err := chat(context.Background(), client, userRequest("hello"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Usage != nil || string(resp.RawUsage) != usage {
+			t.Errorf("%s: usage = %+v, raw %s", usage, resp.Usage, resp.RawUsage)
+		}
+	}
+}

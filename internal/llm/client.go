@@ -109,12 +109,15 @@ func (c *Client) Send(ctx context.Context, body []byte) (*ChatResponse, error) {
 // errorText prepares an error body for display. The key is removed before
 // shortening, because shortening first could leave part of it behind.
 func (c *Client) errorText(body []byte) string {
-	text := strings.ReplaceAll(string(body), c.apiKey, "[REDACTED]")
+	text := c.Redact(string(body))
 	if len(text) > maxErrorBody {
 		text = text[:maxErrorBody] + "..."
 	}
 	return text
 }
+
+// Redact removes the API key from text that will be shown, logged or sent.
+func (c *Client) Redact(s string) string { return strings.ReplaceAll(s, c.apiKey, "[REDACTED]") }
 
 // parseResponse reads usage before the message, so that a reply with a broken
 // message still reports what it cost.
@@ -128,8 +131,14 @@ func parseResponse(data []byte) (*ChatResponse, error) {
 		return resp, err
 	}
 	resp.RawUsage = wire.Usage
-	if err := json.Unmarshal(wire.Usage, &resp.Usage); err != nil {
-		resp.Usage = nil // missing or unreadable; RawUsage has the evidence
+	// A count that is missing must not be read as zero.
+	var counts struct {
+		Prompt     *int `json:"prompt_tokens"`
+		Completion *int `json:"completion_tokens"`
+	}
+	if json.Unmarshal(wire.Usage, &counts) != nil || counts.Prompt == nil || counts.Completion == nil ||
+		json.Unmarshal(wire.Usage, &resp.Usage) != nil {
+		resp.Usage = nil // RawUsage has the evidence
 	}
 
 	var choices []struct {
@@ -143,6 +152,9 @@ func parseResponse(data []byte) (*ChatResponse, error) {
 		return resp, errors.New("reply has no choices")
 	}
 	resp.Message, resp.FinishReason = choices[0].Message, choices[0].FinishReason
+	if resp.FinishReason == "insufficient_system_resource" {
+		return resp, errors.New("DeepSeek ran out of capacity in the middle of the reply")
+	}
 	return resp, nil
 }
 

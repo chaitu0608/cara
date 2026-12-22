@@ -52,7 +52,7 @@ type ChatRequest struct {
 type ChatResponse struct {
 	Message      Message
 	FinishReason string
-	Usage        *Usage          // nil when the reply had no readable usage
+	Usage        *Usage          // nil when the reply had no complete usage
 	RawUsage     json.RawMessage // the usage object exactly as received
 	LogID        string          // X-Respan-Log-Id, or "" when the gateway did not send it
 }
