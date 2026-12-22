@@ -33,7 +33,7 @@ const (
 type options struct {
 	task, workspace, endpoint, runs, ledger string
 	verify                                  string
-	strict, existing                        bool
+	strict                                  bool
 	maxTurns, maxOutput, contextThreshold   int
 	budget                                  float64
 	commandTimeout                          time.Duration
@@ -70,8 +70,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs := flag.NewFlagSet("cara", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&o.task, "task", "", "file with the task for the model (required)")
-	fs.StringVar(&o.workspace, "workspace", "", "directory to work in, outside this one; new or empty unless -existing is set (required)")
-	fs.BoolVar(&o.existing, "existing", false, "work on the files already in the workspace")
+	fs.StringVar(&o.workspace, "workspace", "", "new or empty directory to work in, outside this one (required)")
 	fs.StringVar(&o.endpoint, "endpoint", "gateway", "Respan endpoint: gateway or passthrough")
 	fs.IntVar(&o.maxTurns, "max-turns", 150, "model replies before giving up")
 	fs.IntVar(&o.maxOutput, "max-output-tokens", 16000, "output limit of one reply, reasoning included")
@@ -173,8 +172,7 @@ func revision() string {
 }
 
 // openWorkspace prepares the directory the model works in. It must start empty,
-// so that everything in it afterwards was made by this run, unless the user asks
-// for work on existing files.
+// so that everything in it afterwards was made by this run.
 func openWorkspace(o options, stderr io.Writer) (*tools.Env, error) {
 	if err := os.MkdirAll(o.workspace, 0o755); err != nil {
 		return nil, err
@@ -183,8 +181,8 @@ func openWorkspace(o options, stderr io.Writer) (*tools.Env, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(entries) > 0 && !o.existing {
-		return nil, fmt.Errorf("workspace %s is not empty; use -existing to work on what is there", o.workspace)
+	if len(entries) > 0 {
+		return nil, fmt.Errorf("workspace %s is not empty", o.workspace)
 	}
 	env, err := tools.NewEnv(o.workspace)
 	if err != nil {

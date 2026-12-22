@@ -26,13 +26,12 @@ export RESPAN_API_KEY=...   # never stored or logged by CARA
 ./cara -task tasks/loco-notes.md -workspace ~/cara-notes -budget 0.50
 ```
 
-The workspace must be new or empty, so everything in it afterwards was made by that run. Pass `-existing` to work on files that are already there. Either way it must be outside the directory CARA is started from, which commands cannot read.
+The workspace must be new or empty, so everything in it afterwards was made by that run. It must also be outside the directory CARA is started from, which commands cannot read.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-task` | required | File with the task |
 | `-workspace` | required | Directory the model works in |
-| `-existing` | off | Work on the files already in the workspace |
 | `-endpoint` | `gateway` | `gateway` or `passthrough` |
 | `-budget` | `5` | Most this run may spend, in US dollars; 5 is also the maximum |
 | `-max-turns` | `150` | Model replies before giving up |

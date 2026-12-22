@@ -46,7 +46,6 @@ func TestExitStatus(t *testing.T) {
 		{"budget above the credit", "k", "", "d", []string{"-budget", "6"}, exitSetup, "at most $5.00"},
 		{"no key", "", "", "e", nil, exitSetup, "RESPAN_API_KEY"},
 		{"used workspace", "k", "", "used", nil, exitSetup, "not empty"},
-		{"existing files", "k", "TASK COMPLETE", "used", []string{"-existing"}, exitCompleted, "completed"},
 		{"threshold above the context", "k", "", "i", []string{"-context-threshold", "900000"}, exitSetup, "context-threshold"},
 		{"unknown endpoint", "k", "", "f", []string{"-endpoint", "https://example.com"}, exitSetup, "unknown endpoint"},
 	}
