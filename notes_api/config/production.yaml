@@ -39,13 +39,15 @@ server:
   host: <%= get_env(name="HOST") %>
   # Out of the box middleware configuration. to disable middleware you can changed the `enable` field to `false` of comment the middleware block
   middlewares:
+    # Serve the plain HTML/CSS/JS frontend at `/` (see development.yaml).
     static:
       enable: true
       must_exist: true
       folder:
         uri: "/"
-        path: "assets/static"
-      fallback: "assets/static/404.html"
+        path: "frontend"
+      fallback: "frontend/404.html"
+      precompressed: false
     fallback:
       enable: false
 
@@ -55,7 +57,7 @@ workers:
   #   - BackgroundQueue - Workers operate asynchronously in the background, processing queued.
   #   - ForegroundBlocking - Workers operate in the foreground and block until tasks are completed.
   #   - BackgroundAsync - Workers operate asynchronously in the background, processing tasks with async capabilities.
-  mode: BackgroundAsync
+  mode: ForegroundBlocking
 
   
 

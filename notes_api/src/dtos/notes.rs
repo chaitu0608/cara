@@ -1,13 +1,15 @@
-use chrono::{DateTime, FixedOffset};
+use sea_orm::prelude::DateTimeWithTimeZone;
 use ts_rs::TS;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, TS)]
+/// A note as the API returns it: `id`, `title`, `body` and `created_at`.
+#[derive(serde::Serialize, serde::Deserialize, TS)]
 pub struct NoteDto {
     #[ts(type = "number")]
     pub id: i64,
     pub title: String,
     pub body: String,
-    pub created_at: DateTime<FixedOffset>,
+    #[ts(type = "string")]
+    pub created_at: DateTimeWithTimeZone,
 }
 
 impl From<crate::models::_entities::notes::Model> for NoteDto {
@@ -21,13 +23,15 @@ impl From<crate::models::_entities::notes::Model> for NoteDto {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, TS)]
+/// `POST /api/notes` body. Both fields are required.
+#[derive(serde::Serialize, serde::Deserialize, TS)]
 pub struct CreateNote {
     pub title: String,
     pub body: String,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, TS)]
+/// `PUT /api/notes/:id` body. Replaces the note's `title` and `body`.
+#[derive(serde::Serialize, serde::Deserialize, TS)]
 pub struct UpdateNote {
     pub title: String,
     pub body: String,

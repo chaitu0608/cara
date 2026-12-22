@@ -1,25 +1,30 @@
 #![allow(clippy::unused_async)]
+//! Answers unknown `/api/...` paths with a JSON `404`.
+//!
+//! The frontend is served at `/` by the static-file middleware, which acts as
+//! the app's fallback service. Without this catch-all, a path such as
+//! `/api/nope` would fall through to that service. Registering the wildcard
+//! inside the router keeps every `/api` path in the JSON API.
+
 use axum::http::StatusCode;
-use axum::routing::any;
 use loco_rs::prelude::*;
 
 use crate::dtos::common::ApiError;
 
-/// Catch-all for unknown paths under `/api` so the static frontend fallback
-/// never answers an API request.
 #[debug_handler]
-pub async fn not_found(State(_ctx): State<AppContext>) -> Result<Response> {
+async fn not_found() -> Response {
     let error = ApiError {
         code: "not_found".to_string(),
-        message: "not found".to_string(),
+        message: "unknown API endpoint".to_string(),
         details: None,
     };
-    Ok((StatusCode::NOT_FOUND, Json(error)).into_response())
+
+    (StatusCode::NOT_FOUND, Json(error)).into_response()
 }
 
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/api")
-        .add("/", any(not_found))
-        .add("/{*rest}", any(not_found))
+        .add("/", axum::routing::any(not_found))
+        .add("/{*rest}", axum::routing::any(not_found))
 }

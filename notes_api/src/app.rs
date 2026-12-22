@@ -47,9 +47,11 @@ impl Hooks for App {
 
     fn routes(_ctx: &AppContext) -> AppRoutes {
         AppRoutes::with_default_routes() // controller routes below
-            .add_route(controllers::api::routes())
             .add_route(controllers::notes::routes())
             .add_route(controllers::auth::routes())
+            // Unknown `/api/...` paths answer JSON 404 instead of falling
+            // through to the static frontend at `/`.
+            .add_route(controllers::api::routes())
     }
     async fn connect_workers(ctx: &AppContext, queue: &Queue) -> Result<()> {
         queue.register(DownloadWorker::build(ctx)).await?;
