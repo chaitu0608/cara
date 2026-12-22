@@ -31,7 +31,7 @@ var systemPrompt string
 
 // Sent when the model stops calling tools without saying whether it is done.
 const (
-	nudge       = "No human is available to answer. Continue working on the task. When it is fully done and verified, reply starting with TASK COMPLETE; if it is impossible, reply starting with TASK FAILED."
+	nudge       = "No human is available to answer. If the task is already done and verified, do not check it again: reply with TASK COMPLETE and a one-line summary. Otherwise continue working on it. If it is impossible, reply starting with TASK FAILED."
 	cutOff      = "Your previous reply was cut off at the output token limit. Think briefly, then make the next tool call or give the final answer."
 	cutOffCall  = "ERROR: your reply reached the output token limit in the middle of this call, so it did not run. Do it in smaller parts, for example write a large file as a short version and extend it with edit."
 	checkFailed = "The task is not complete. The harness ran its own check and it failed. Fix the cause in the project, verify it, then reply starting with TASK COMPLETE again.\n\nCheck: %s\n\n%s"
