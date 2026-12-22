@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,7 @@ const (
 )
 
 type options struct {
+	verify                                  string
 	strict                                  bool
 	task, workspace, endpoint, runs, ledger string
 	maxTurns, maxOutput, contextThreshold   int
@@ -68,6 +70,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs := flag.NewFlagSet("cara", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.BoolVar(&o.strict, "strict-usage", false, "stop on missing or inconsistent usage")
+	fs.StringVar(&o.verify, "verify", "", "optional independent shell check in the workspace after reported success")
 	fs.StringVar(&o.task, "task", "", "file with the task for the model (required)")
 	fs.StringVar(&o.workspace, "workspace", "", "new or empty directory to work in, outside this one (required)")
 	fs.StringVar(&o.endpoint, "endpoint", "gateway", "Respan endpoint: gateway or passthrough")
@@ -141,6 +144,17 @@ func start(ctx context.Context, o options, stderr io.Writer) (*runlog.Summary, e
 	}
 	summary := a.Run(ctx, string(task))
 	summary.Endpoint, summary.Model = endpoint.BaseURL, endpoint.Model
+	if o.verify != "" && summary.Result == agent.Completed {
+		out, ok := verify(ctx, env, o.verify)
+		log.Event("verification", map[string]any{"command": o.verify, "result": out, "passed": ok})
+		summary.Verified = &ok
+		if ok {
+			summary.Reason = "model reported completion and the configured check passed"
+		} else {
+			summary.Result = agent.Failed
+			summary.Reason = "model reported completion but the configured check failed"
+		}
+	}
 	if err := log.Finish(summary); err != nil {
 		summary.Result, summary.Reason = agent.Stopped, err.Error()
 	}
@@ -176,4 +190,11 @@ func openWorkspace(o options, stderr io.Writer) (*tools.Env, error) {
 		fmt.Fprintln(stderr, "warning: no sandbox on this system; commands run with your full permissions")
 	}
 	return env, nil
+}
+
+// Verification runs once, under the same bounds, without sending more model requests.
+func verify(ctx context.Context, env *tools.Env, command string) (string, bool) {
+	args, _ := json.Marshal(map[string]any{"command": command, "timeout_seconds": 900})
+	out := env.Call(ctx, "bash", string(args))
+	return out, strings.HasSuffix(out, "[exit 0]")
 }

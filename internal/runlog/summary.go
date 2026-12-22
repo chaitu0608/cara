@@ -9,6 +9,7 @@ import (
 
 // Summary holds the final numbers of a run.
 type Summary struct {
+	Verified     *bool  `json:"verified,omitempty"`
 	Result       string `json:"result"` // "completed", "failed" or "stopped"
 	Reason       string `json:"reason"`
 	FinalMessage string `json:"final_message,omitempty"`

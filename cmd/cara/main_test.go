@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chaitu0608/cara/internal/llm"
 )
@@ -56,5 +58,25 @@ func TestExitStatus(t *testing.T) {
 				t.Errorf("output has no %q:\n%s", tt.output, out.String())
 			}
 		})
+	}
+}
+
+func TestVerificationResults(t *testing.T) {
+	for _, tt := range []struct {
+		command string
+		ok      bool
+	}{{"exit 3", false}, {"test -f evidence", true}} {
+		env, err := openWorkspace(options{workspace: t.TempDir(), commandTimeout: time.Minute}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer env.Cleanup()
+		if err := os.WriteFile(filepath.Join(env.Root, "evidence"), []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, ok := verify(context.Background(), env, tt.command)
+		if ok != tt.ok {
+			t.Errorf("%s: %v", tt.command, ok)
+		}
 	}
 }
