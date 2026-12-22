@@ -36,7 +36,7 @@ const (
 	maxNudges   = 3
 	maxChecks   = 3
 	maxRetries  = 3       // per turn
-	maxContext  = 990_000 // tokens of prompt and reply, just under DeepSeek Flash's 1M
+	maxContext  = 990_000 // prompt bytes plus reply tokens; a larger request is refused before it costs anything
 	maxWait     = 2 * time.Minute
 )
 

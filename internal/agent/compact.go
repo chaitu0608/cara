@@ -121,6 +121,9 @@ func (r record) with(messages []llm.Message) record {
 		}
 	}
 	for _, m := range messages {
+		if m.Role == "user" {
+			r.steps = append(r.steps, "Harness: "+clip(*m.Content, 400))
+		}
 		if m.Role != "assistant" {
 			continue
 		}

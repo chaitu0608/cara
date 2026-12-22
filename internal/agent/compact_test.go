@@ -152,3 +152,13 @@ func TestRecordKeepsRepeatedFailuresAsFailures(t *testing.T) {
 		t.Errorf("%d of 3 failed edits recorded as failures:\n%s", n, *rec.Content)
 	}
 }
+
+// What the harness told the model, such as a failed check, is not in any tool
+// result, so the record has to carry it.
+func TestRecordKeepsMessagesFromTheHarness(t *testing.T) {
+	said, told := "TASK COMPLETE", "The task is not complete. The harness ran its own check and it failed."
+	text := record{}.with([]llm.Message{{Role: "assistant", Content: &said}, {Role: "user", Content: &told}}).String()
+	if !strings.Contains(text, "- You said: TASK COMPLETE\n- Harness: "+told+"\n") {
+		t.Errorf("record:\n%s", text)
+	}
+}
