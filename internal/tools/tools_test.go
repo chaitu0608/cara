@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func newEnv(t *testing.T) *Env {
@@ -155,6 +156,22 @@ func TestTruncateKeepsHeadAndTail(t *testing.T) {
 	out := truncate(s, 100)
 	if !strings.HasPrefix(out, "aaa") || !strings.HasSuffix(out, "END") || len(out) > 200 {
 		t.Fatal(out)
+	}
+}
+
+// A cut can fall inside a multi-byte character. JSON would replace the broken
+// half, so the model would see text that was never there.
+func TestTruncationKeepsTextValid(t *testing.T) {
+	env := newEnv(t)
+	os.WriteFile(filepath.Join(env.Root, "long.txt"), []byte("x"+strings.Repeat("\u20ac", 5000)), 0o600)
+	for tool, args := range map[string]string{"read": `{"path":"long.txt"}`, "bash": `{"command":"cat long.txt"}`} {
+		for cut := 0; cut < 12; cut++ { // move the cuts through every byte of a character
+			env.MaxOutput = 4000 + cut
+			out := env.Call(context.Background(), tool, args)
+			if !utf8.ValidString(out) || !strings.Contains(out, "bytes truncated") {
+				t.Fatalf("%s, cap %d: invalid or not truncated", tool, env.MaxOutput)
+			}
+		}
 	}
 }
 
