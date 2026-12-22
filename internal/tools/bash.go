@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -64,11 +65,16 @@ func runBash(ctx context.Context, env *Env, args json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
+	body = colorCode.ReplaceAllString(body, "")
 	if body == "" {
 		body = "(no output)"
 	}
 	return strings.TrimSuffix(body, "\n") + "\n[" + status + "]", nil
 }
+
+// colorCode matches terminal styling. It means nothing to the model but takes
+// several tokens each time, and some programs print it even when NO_COLOR is set.
+var colorCode = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 // wait waits for cmd, killing its process group on timeout or cancellation,
 // and describes how it ended.
@@ -151,7 +157,8 @@ var allowedEnv = map[string]bool{
 }
 
 // commandEnv is the environment of every command the model runs: the allowed
-// variables, plus settings that turn off prompts and colors.
+// variables, plus settings that turn off prompts, colors and Cargo's progress
+// lines. Quiet Cargo still prints warnings, errors, failed tests and test counts.
 func commandEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -160,5 +167,5 @@ func commandEnv() []string {
 			env = append(env, kv)
 		}
 	}
-	return append(env, "CI=1", "TERM=dumb", "NO_COLOR=1", "CARGO_TERM_COLOR=never")
+	return append(env, "CI=1", "TERM=dumb", "NO_COLOR=1", "CARGO_TERM_COLOR=never", "CARGO_TERM_QUIET=true")
 }

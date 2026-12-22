@@ -106,6 +106,50 @@ func TestBashCapsHugeOutput(t *testing.T) {
 	}
 }
 
+// Some programs, such as servers with a colored log, ignore NO_COLOR.
+func TestBashRemovesColorCodes(t *testing.T) {
+	env := newEnv(t)
+	out := env.Call(context.Background(), "bash", `{"command":"printf '\\033[2m12:00\\033[0m \\033[1;31mERROR\\033[0m app: port 5150 in use [E98]\\n'; exit 1"}`)
+	if want := "12:00 ERROR app: port 5150 in use [E98]\n[exit 1]"; out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}
+
+// Cargo must not spend output on progress, but everything needed to judge and
+// fix a build has to survive.
+func TestCargoReportsResultsWithoutProgress(t *testing.T) {
+	if _, err := exec.LookPath("cargo"); err != nil {
+		t.Skip("cargo is not installed")
+	}
+	env := newEnv(t)
+	env.DefaultTimeout, env.MaxTimeout = time.Minute, time.Minute
+	ctx := context.Background()
+	env.Call(ctx, "write", `{"path":"Cargo.toml","content":"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"}`)
+	env.Call(ctx, "write", `{"path":"tests/sum.rs","content":"#[test]\nfn adds() { assert_eq!(demo::add(1, 2), 3); }\n#[test]\nfn adds_zero() { assert_eq!(demo::add(1, 0), 1); }\n"}`)
+
+	for _, tt := range []struct {
+		name, body, command string
+		want                []string
+	}{
+		{"compile error", `\"three\"`, "cargo test", []string{"error[E0308]: mismatched types", "src/lib.rs:1:", "expected `i32`", "could not compile `demo`", "[exit 101]"}},
+		{"failing test", "a - b", "cargo test", []string{"adds", "tests/sum.rs:2:", "left: -1", "right: 3", "1 passed; 1 failed", "[exit 101]"}},
+		{"warning", "let unused = 1; a + b", "cargo build", []string{"warning: unused variable: `unused`", "src/lib.rs:1:", "[exit 0]"}},
+		{"passing tests", "a + b", "cargo test", []string{"test result: ok. 2 passed; 0 failed", "[exit 0]"}},
+		{"details on request", "a + b", "cargo test -v", []string{"Running", "test adds ... ok"}},
+	} {
+		env.Call(ctx, "write", `{"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { `+tt.body+` }\n"}`)
+		out := env.Call(ctx, "bash", `{"command":"`+tt.command+`"}`)
+		for _, want := range tt.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: no %q in:\n%s", tt.name, want, out)
+			}
+		}
+		if !strings.Contains(tt.command, "-v") && (strings.Contains(out, "Compiling") || strings.Contains(out, "Finished")) {
+			t.Errorf("%s: progress in:\n%s", tt.name, out)
+		}
+	}
+}
+
 func TestTruncateKeepsHeadAndTail(t *testing.T) {
 	s := strings.Repeat("a", 1000) + "END"
 	out := truncate(s, 100)
